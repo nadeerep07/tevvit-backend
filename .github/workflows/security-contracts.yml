@@ -1,0 +1,25 @@
+name: CI — OpenAPI & Secret Scanning
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  openapi-validate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate OpenAPI v1 YAML syntax
+        run: python3 -c "import yaml; yaml.safe_load(open('contracts/openapi/openapi.v1.yaml')); print('OpenAPI YAML valid')"
+
+  secret-scan:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Run Gitleaks secret scan
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

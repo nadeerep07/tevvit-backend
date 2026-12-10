@@ -1,0 +1,71 @@
+# Authoritative Tevvit Production Deployment Orchestration (AWS EC2)
+# Uses independently built, versioned container images from GHCR or AWS ECR.
+# Source repositories are NEVER cloned onto the production EC2 host.
+# Do NOT deploy to production without explicit founder approval.
+
+services:
+  nginx:
+    image: nginx:1.27-alpine
+    container_name: tevvit-nginx
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ../nginx/tevvit.conf.template:/etc/nginx/conf.d/default.conf:ro
+      - /etc/letsencrypt:/etc/letsencrypt:ro
+    depends_on:
+      - api
+      - shop-web
+      - owner-admin
+      - super-admin
+
+  api:
+    image: ${CONTAINER_REGISTRY:-ghcr.io/tevvit}/tevvit-backend:${BACKEND_IMAGE_TAG:-latest}
+    container_name: tevvit-api
+    restart: unless-stopped
+    entrypoint: ["/app/api"]
+    env_file:
+      - ./env/backend.env
+    expose:
+      - "8080"
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8080/healthz"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+
+  worker:
+    image: ${CONTAINER_REGISTRY:-ghcr.io/tevvit}/tevvit-backend:${BACKEND_IMAGE_TAG:-latest}
+    container_name: tevvit-worker
+    restart: unless-stopped
+    entrypoint: ["/app/worker"]
+    env_file:
+      - ./env/backend.env
+
+  shop-web:
+    image: ${CONTAINER_REGISTRY:-ghcr.io/tevvit}/tevvit-shop-web:${SHOP_WEB_IMAGE_TAG:-latest}
+    container_name: tevvit-shop-web
+    restart: unless-stopped
+    env_file:
+      - ./env/shop-web.env
+    expose:
+      - "3000"
+
+  owner-admin:
+    image: ${CONTAINER_REGISTRY:-ghcr.io/tevvit}/tevvit-owner-admin:${OWNER_ADMIN_IMAGE_TAG:-latest}
+    container_name: tevvit-owner-admin
+    restart: unless-stopped
+    env_file:
+      - ./env/owner-admin.env
+    expose:
+      - "3001"
+
+  super-admin:
+    image: ${CONTAINER_REGISTRY:-ghcr.io/tevvit}/tevvit-super-admin:${SUPER_ADMIN_IMAGE_TAG:-latest}
+    container_name: tevvit-super-admin
+    restart: unless-stopped
+    env_file:
+      - ./env/super-admin.env
+    expose:
+      - "3002"

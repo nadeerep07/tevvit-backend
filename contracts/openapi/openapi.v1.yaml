@@ -1,0 +1,415 @@
+openapi: 3.1.0
+info:
+  title: Tevvit Service Operations Management Platform API
+  version: 1.0.0
+  description: >-
+    Authoritative REST API contract (/api/v1) for Tevvit Shop Web, Owner Admin,
+    Tevvit Super Admin, and Flutter Android/iOS applications.
+  contact:
+    name: Tevvit Engineering
+    url: https://tevvit.com
+    email: info.tevvit@gmail.com
+servers:
+  - url: http://localhost:8080
+    description: Local Development
+  - url: https://api.tevvit.com
+    description: Production (Pending Approval)
+security:
+  - BearerAuth: []
+paths:
+  /healthz:
+    get:
+      summary: Process liveness probe
+      security: []
+      responses:
+        '200':
+          description: Service alive
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HealthResponse'
+  /readyz:
+    get:
+      summary: Service readiness probe (database & dependencies)
+      security: []
+      responses:
+        '200':
+          description: Service ready
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HealthResponse'
+        '503':
+          description: Dependency unavailable
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+  /api/v1/app-config:
+    get:
+      summary: Mobile & client version compatibility configuration
+      security: []
+      parameters:
+        - name: platform
+          in: query
+          required: true
+          schema:
+            type: string
+            enum: [android, ios, web]
+      responses:
+        '200':
+          description: Platform release configuration
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AppConfigResponse'
+  /api/v1/auth/login:
+    post:
+      summary: Authenticate shop user or platform administrator
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/LoginRequest'
+      responses:
+        '200':
+          description: Authenticated session established
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuthResponse'
+        '401':
+          $ref: '#/components/responses/Error'
+  /api/v1/auth/refresh:
+    post:
+      summary: Rotate refresh token and issue a new short-lived access JWT
+      security: []
+      responses:
+        '200':
+          description: Rotated token pair
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuthResponse'
+        '401':
+          $ref: '#/components/responses/Error'
+  /api/v1/auth/logout:
+    post:
+      summary: Revoke current session
+      responses:
+        '204':
+          description: Logged out
+  /api/v1/me:
+    get:
+      summary: Return authenticated user profile, active organization, and permissions
+      responses:
+        '200':
+          description: Current identity
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  user_id: { type: string, format: uuid }
+                  email: { type: string, format: email }
+                  full_name: { type: string }
+                  active_organization_id: { type: string, format: uuid, nullable: true }
+                  permissions:
+                    type: array
+                    items: { type: string }
+  /api/v1/organizations:
+    get:
+      summary: List organizations the authenticated user belongs to
+      responses:
+        '200':
+          description: Authorized organizations
+  /api/v1/organization:
+    get:
+      summary: Get active organization details and dynamic branding configuration
+      responses:
+        '200':
+          description: Active organization and branding
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OrganizationBranding'
+  /api/v1/work-orders:
+    get:
+      summary: List work orders for the active organization
+      parameters:
+        - name: status
+          in: query
+          schema:
+            $ref: '#/components/schemas/WorkOrderStatus'
+        - name: q
+          in: query
+          schema: { type: string }
+        - name: cursor
+          in: query
+          schema: { type: string }
+        - name: limit
+          in: query
+          schema: { type: integer, minimum: 1, maximum: 100, default: 25 }
+      responses:
+        '200':
+          description: Paginated work orders
+    post:
+      summary: Register a new work order with atomic custom reference ID
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateWorkOrderRequest'
+      responses:
+        '201':
+          description: Work order created
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WorkOrder'
+        '400':
+          $ref: '#/components/responses/Error'
+  /api/v1/work-orders/{id}:
+    get:
+      summary: Retrieve full work order detail, quotations, payments, and history
+      parameters:
+        - $ref: '#/components/parameters/ResourceID'
+      responses:
+        '200':
+          description: Work order details
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WorkOrder'
+        '404':
+          $ref: '#/components/responses/Error'
+  /api/v1/work-orders/{id}/transitions:
+    post:
+      summary: Execute an explicit server-validated work order state transition
+      parameters:
+        - $ref: '#/components/parameters/ResourceID'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [action, expected_version]
+              properties:
+                action: { type: string }
+                expected_version: { type: integer, minimum: 1 }
+                reason: { type: string }
+                notes: { type: string }
+      responses:
+        '200':
+          description: Transition applied
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WorkOrder'
+        '409':
+          $ref: '#/components/responses/Error'
+  /api/v1/work-orders/{id}/quotations:
+    post:
+      summary: Create initial or revised quotation version
+      parameters:
+        - $ref: '#/components/parameters/ResourceID'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      responses:
+        '201':
+          description: Quotation created
+  /api/v1/quotations/{id}/responses:
+    post:
+      summary: Record staff-verified manual customer approval or rejection
+      parameters:
+        - $ref: '#/components/parameters/ResourceID'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      responses:
+        '200':
+          description: Quotation decision recorded
+  /api/v1/work-orders/{id}/payments:
+    post:
+      summary: Record a full or partial customer payment (idempotent)
+      parameters:
+        - $ref: '#/components/parameters/ResourceID'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      responses:
+        '201':
+          description: Payment recorded
+  /api/v1/work-orders/{id}/handover:
+    post:
+      summary: Record physical item handover or non-repairable return
+      parameters:
+        - $ref: '#/components/parameters/ResourceID'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      responses:
+        '201':
+          description: Handover recorded
+  /api/v1/platform/organizations:
+    post:
+      summary: Onboard and provision a new tenant organization (Super Admin only)
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      responses:
+        '201':
+          description: Organization created and provisioning initiated
+  /api/v1/webhooks/whatsapp:
+    get:
+      summary: Meta WhatsApp webhook challenge verification
+      security: []
+      responses:
+        '200':
+          description: Challenge echoed
+    post:
+      summary: Receive HMAC-signed Meta WhatsApp delivery and quick-reply events
+      security: []
+      responses:
+        '200':
+          description: Webhook acknowledged
+components:
+  securitySchemes:
+    BearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+  parameters:
+    ResourceID:
+      name: id
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: false
+      schema:
+        type: string
+        format: uuid
+  responses:
+    Error:
+      description: Standard Tevvit API error envelope
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+  schemas:
+    HealthResponse:
+      type: object
+      required: [status, service, timestamp]
+      properties:
+        status: { type: string, enum: [ok, degraded] }
+        service: { type: string }
+        version: { type: string }
+        timestamp: { type: string, format: date-time }
+    ErrorResponse:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: object
+          required: [code, message, request_id]
+          properties:
+            code: { type: string }
+            message: { type: string }
+            request_id: { type: string }
+            details:
+              type: array
+              items:
+                type: object
+                properties:
+                  field: { type: string }
+                  issue: { type: string }
+    Money:
+      type: object
+      required: [amount_minor, currency]
+      properties:
+        amount_minor: { type: integer, format: int64, example: 15000 }
+        currency: { type: string, minLength: 3, maxLength: 3, example: AED }
+    LoginRequest:
+      type: object
+      required: [email, password]
+      properties:
+        email: { type: string, format: email }
+        password: { type: string, minLength: 8 }
+    AuthResponse:
+      type: object
+      required: [access_token, expires_in_seconds]
+      properties:
+        access_token: { type: string }
+        refresh_token: { type: string, description: Returned for mobile clients; web uses HttpOnly cookie }
+        expires_in_seconds: { type: integer }
+    AppConfigResponse:
+      type: object
+      required: [platform, latest_version, minimum_supported_version, force_update, maintenance_mode]
+      properties:
+        platform: { type: string, enum: [android, ios, web] }
+        latest_version: { type: string, example: "1.0.0+1" }
+        minimum_supported_version: { type: string, example: "1.0.0+1" }
+        recommended_update: { type: boolean }
+        force_update: { type: boolean }
+        maintenance_mode: { type: boolean }
+        update_message: { type: string }
+        store_url: { type: string, format: uri }
+    OrganizationBranding:
+      type: object
+      required: [organization_id, business_name, primary_color, secondary_color, config_version]
+      properties:
+        organization_id: { type: string, format: uuid }
+        business_name: { type: string }
+        logo_url: { type: string, format: uri, nullable: true }
+        primary_color: { type: string, pattern: '^#[0-9A-Fa-f]{6}$', example: '#4F46E5' }
+        secondary_color: { type: string, pattern: '^#[0-9A-Fa-f]{6}$', example: '#818CF8' }
+        accent_color: { type: string, pattern: '^#[0-9A-Fa-f]{6}$', nullable: true }
+        currency: { type: string, example: AED }
+        timezone: { type: string, example: Asia/Dubai }
+        config_version: { type: integer }
+    WorkOrderStatus:
+      type: string
+      enum:
+        - RECEIVED
+        - UNDER_INSPECTION
+        - SERVICE_NOT_POSSIBLE
+        - AWAITING_CUSTOMER_APPROVAL
+        - APPROVED_WAITING_FOR_SERVICE
+        - SERVICE_IN_PROGRESS
+        - READY_FOR_COLLECTION
+        - CUSTOMER_REJECTED
+        - RETURN_PENDING
+        - DELIVERED
+        - CLOSED
+        - CANCELLED
+    CreateWorkOrderRequest:
+      type: object
+      required: [customer_id, category_id, item_name, reported_issue]
+      properties:
+        customer_id: { type: string, format: uuid }
+        category_id: { type: string, format: uuid }
+        item_name: { type: string }
+        brand: { type: string }
+        model: { type: string }
+        serial_number: { type: string }
+        reported_issue: { type: string }
+        notes: { type: string }
+        whatsapp_mode: { type: string, enum: [AUTO, MANUAL, DISABLED], default: AUTO }
+        custom_fields: { type: object, additionalProperties: true }
+    WorkOrder:
+      type: object
+      required: [id, reference_id, status, payment_status, version, created_at]
+      properties:
+        id: { type: string, format: uuid }
+        reference_id: { type: string, example: AME-000001 }
+        status: { $ref: '#/components/schemas/WorkOrderStatus' }
+        payment_status:
+          type: string
+          enum: [UNPAID, PARTIALLY_PAID, PAID, REFUNDED, WAIVED]
+        version: { type: integer }
+        agreed_amount: { $ref: '#/components/schemas/Money' }
+        created_at: { type: string, format: date-time }
