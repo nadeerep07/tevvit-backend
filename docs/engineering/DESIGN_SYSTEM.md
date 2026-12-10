@@ -29,7 +29,8 @@
 - Backend validates hex format (`^#[0-9A-Fa-f]{6}$`) and computes WCAG AA (`>= 4.5:1`) foreground contrast (`#FFFFFF` vs `#101828`).
 - Semantic status colours (`success #16A34A`, `warning #D97706`, `danger #DC2626`, `info #2563EB`) are **never overridden** by tenant branding.
 
-## 4. Layout Patterns
+## 4. Layout Patterns & Brand Motion
 
 - **Desktop (`>= 1024px`)**: Full-colour sidebar with curved active navigation selection, rounded content workspace, sticky top search & notifications bar, filterable tables.
 - **Mobile (`390px`–`767px`)**: Native-style bottom navigation bar with safe-area padding, compact work order cards, touch targets `>= 44px`, bottom sheets for quick transitions.
+- **Official Brand Motion**: See [`MOTION_DESIGN_SYSTEM.md`](MOTION_DESIGN_SYSTEM.md) for the verified 4-layer vector symbol (`viewBox 0 0 240 192`), 1650ms splash reveal, 2200ms looping loader, and global loading standards.

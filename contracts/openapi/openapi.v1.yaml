@@ -272,6 +272,58 @@ paths:
       responses:
         '200':
           description: Webhook acknowledged
+  /api/v1/product-tours/progress:
+    get:
+      summary: List authenticated user's Product Tour progress for the active organization
+      parameters:
+        - name: app_id
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: [shop_web, owner_admin, super_admin, mobile]
+      responses:
+        '200':
+          description: User's versioned walkthrough progress records
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/ProductTourProgress'
+        '401':
+          $ref: '#/components/responses/Error'
+  /api/v1/product-tours/{tourId}/progress:
+    put:
+      summary: Idempotently record or update authenticated user's Product Tour progress
+      parameters:
+        - name: tourId
+          in: path
+          required: true
+          schema:
+            type: string
+            example: shop.introduction
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpsertProductTourProgressRequest'
+      responses:
+        '200':
+          description: Persisted walkthrough progress
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProductTourProgress'
+        '400':
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Error'
 components:
   securitySchemes:
     BearerAuth:
@@ -413,3 +465,29 @@ components:
         version: { type: integer }
         agreed_amount: { $ref: '#/components/schemas/Money' }
         created_at: { type: string, format: date-time }
+    ProductTourStatus:
+      type: string
+      enum: [NOT_STARTED, IN_PROGRESS, COMPLETED, SKIPPED]
+    UpsertProductTourProgressRequest:
+      type: object
+      required: [app_id, tour_version, status]
+      properties:
+        app_id: { type: string, enum: [shop_web, owner_admin, super_admin, mobile] }
+        tour_version: { type: integer, minimum: 1, example: 1 }
+        status: { $ref: '#/components/schemas/ProductTourStatus' }
+        last_completed_step_id: { type: string, example: dashboard.overview }
+    ProductTourProgress:
+      type: object
+      required: [user_id, app_id, tour_id, tour_version, status, updated_at]
+      properties:
+        user_id: { type: string, format: uuid }
+        organization_id: { type: string, format: uuid }
+        app_id: { type: string, enum: [shop_web, owner_admin, super_admin, mobile] }
+        tour_id: { type: string, example: shop.introduction }
+        tour_version: { type: integer, minimum: 1 }
+        status: { $ref: '#/components/schemas/ProductTourStatus' }
+        last_completed_step_id: { type: string }
+        started_at: { type: string, format: date-time }
+        completed_at: { type: string, format: date-time }
+        skipped_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
