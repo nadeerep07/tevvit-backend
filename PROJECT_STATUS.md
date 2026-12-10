@@ -38,6 +38,15 @@
 | `tevvit-backend`: `go build` (`cmd/api`, `cmd/worker`, `cmd/migrate`) | **PASS** | All 3 binaries compiled cleanly |
 | Cross-repo isolation check (zero `../tevvit-*` code imports) | **PASS** | Verified across `tevvit-backend`, `tevvit-web`, `tevvit-mobile` |
 | JSON configs & contract locks (`package.json`, `tsconfig.json`, `turbo.json`, `contracts.lock.json`, `manifest.webmanifest`) | **PASS** | All parsed cleanly |
-| `tevvit-web`: `pnpm install` / Next.js builds | **Not Run (Offline Sandbox)** | Requires npm registry network access |
-| `tevvit-mobile`: `flutter analyze` / `flutter test` | **Not Run (Sandbox)** | `flutter` binary not accessible inside sandbox |
+| `tevvit-web`: `pnpm install`, `pnpm typecheck`, `pnpm build` (all 3 Next.js apps) | **PASS** | `shop-web`, `owner-admin`, `super-admin` typechecked & built cleanly (`Next.js 15.5.29`) |
+| `tevvit-mobile`: `flutter pub get`, `flutter analyze`, `flutter test` | **PASS** | Fixed `dirham_symbol: ^0.5.3`; 0 analyzer issues; 2/2 tests passed |
 | Docker Compose / Live Postgres migrations | **Not Run (Sandbox)** | `docker` daemon not accessible inside sandbox |
+
+## 5. Timestamped Code Change Log
+
+| Date & Time (IST) | Repository | Change Summary |
+| :--- | :--- | :--- |
+| `2026-12-10 15:25` | Initial Monorepo | Created full Tevvit foundation: docs, 16 ADRs, 15 agents, 10 rules, 14 skills, Go backend, Next.js apps, Flutter app, Docker, CI |
+| `2026-12-10 15:44` | `tevvit-backend`, `tevvit-web`, `tevvit-mobile` | Restructured into 3 independent Git repositories (ADR-0017) and extracted `apps/owner-admin` on port 3001 (ADR-0018); added EC2 prod deploy & 4-domain Nginx |
+| `2026-12-10 15:54` | `tevvit-web`, `tevvit-mobile` | Fixed `dirham_symbol` constraint (`^0.5.3`), Flutter 3.47+ analyzer deprecation notices, and missing `@tevvit/*` deps in `shop-web`/`super-admin`; verified `pnpm typecheck/build`, `flutter analyze/test`, `go vet/test -race` |
+| `2026-12-10 15:57` | `tevvit-backend`, `tevvit-web`, `tevvit-mobile` | Version-controlled all remaining parent files (`.agents/`, `references/stitch-designs/`, `assets/`, `scripts/`, workspace `.md` templates) inside the 3 repos; added timestamped code-change logging rule |
