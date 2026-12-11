@@ -24,6 +24,7 @@
 | [ADR-0016](ADR-0016-shared-openapi-contracts.md) | Shared OpenAPI v1 Contract as Single Source of Truth | Accepted | 2026-12-10 |
 | [ADR-0017](ADR-0017-three-independent-repositories.md) | Three Independent Git Repositories Inside Shared Workspace | Accepted | 2026-12-10 |
 | [ADR-0018](ADR-0018-independent-owner-admin-app.md) | Independent Next.js Application for Shop Owner Administration | Accepted | 2026-12-10 |
+| [ADR-0019](ADR-0019-customer-tracking-portal-and-channel-independent-notifications.md) | Independent Customer Tracking Portal (`track.tevvit.com`) & Channel-Independent Notification Architecture | Accepted | 2026-12-11 |
 
 ## ADR Template
 

@@ -55,3 +55,6 @@ npm-debug.log*
 pnpm-debug.log*
 logs/
 tmp/
+
+# Local dev-up runtime PIDs, logs, and binaries
+.dev/

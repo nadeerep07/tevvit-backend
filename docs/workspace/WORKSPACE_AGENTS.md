@@ -30,7 +30,7 @@ This parent `tevvit/` directory is the **central local Antigravity workspace** (
 - **Backend Authority**: All auth, RBAC, tenant resolution, state transitions, atomic reference IDs, and subscription entitlements are enforced by `tevvit-backend`.
 - **State Machines**: Explicit server-side transitions for Work Orders, Quotations, Payments, WhatsApp Deliveries, and Subscriptions.
 - **WhatsApp Scope**: Optional automated Meta Cloud API notifications & structured quick-reply approvals only. No general chat inbox or free-text approval parsing.
-- **Financial Integrity**: Integer minor units + ISO 4217 currency code; never floats; never sum across currencies without conversion.
+- **Financial Integrity & Currency Standards**: Integer minor units + ISO 4217 currency code; never floats; never sum across currencies without conversion; never use formatted currency strings for calculations. All web AED displays/inputs must use centralized `@tevvit/ui` (`TevvitMoney` / `TevvitMoneyInput` backed by pinned `dirham-kit`), and Flutter must use `TevvitMoneyText` (`dirham_symbol`), with dynamic `Intl.NumberFormat`/`intl` support for all other currencies, no hardcoded currency symbols in UI components, plain-text formatting (`AED 420.00`) for WhatsApp/logs, and mandatory regression testing before upgrading currency packages.
 - **Backward Compatibility**: Preserve `/api/v1` for installed Flutter apps; expand-and-contract migrations.
 - **Brand Integrity**: Never recreate Tevvit logos with synthetic SVG paths. Shop Web & Owner Admin inherit dynamic tenant branding post-auth; Super Admin is permanently Tevvit-branded.
 

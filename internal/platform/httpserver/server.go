@@ -1,30 +1,409 @@
 package httpserver
 
 import (
+	"context"
+	"crypto/rand"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
+	"strings"
 	"time"
 
+	authapp "github.com/tevvit/tevvit-backend/internal/modules/auth/application"
+	authdomain "github.com/tevvit/tevvit-backend/internal/modules/auth/domain"
+	"github.com/tevvit/tevvit-backend/internal/modules/auth/security"
+	authtransport "github.com/tevvit/tevvit-backend/internal/modules/auth/transport"
+	custapp "github.com/tevvit/tevvit-backend/internal/modules/customers/application"
+	custdomain "github.com/tevvit/tevvit-backend/internal/modules/customers/domain"
+	custtransport "github.com/tevvit/tevvit-backend/internal/modules/customers/transport"
 	"github.com/tevvit/tevvit-backend/internal/modules/health"
+	orgapp "github.com/tevvit/tevvit-backend/internal/modules/organizations/application"
+	orgtransport "github.com/tevvit/tevvit-backend/internal/modules/organizations/transport"
+	payapp "github.com/tevvit/tevvit-backend/internal/modules/payments/application"
+	paytransport "github.com/tevvit/tevvit-backend/internal/modules/payments/transport"
+	producttourapp "github.com/tevvit/tevvit-backend/internal/modules/producttour/application"
+	producttourtransport "github.com/tevvit/tevvit-backend/internal/modules/producttour/transport"
+	subapp "github.com/tevvit/tevvit-backend/internal/modules/subscriptions/application"
+	subdomain "github.com/tevvit/tevvit-backend/internal/modules/subscriptions/domain"
+	subtransport "github.com/tevvit/tevvit-backend/internal/modules/subscriptions/transport"
+	trackapp "github.com/tevvit/tevvit-backend/internal/modules/tracking/application"
+	tracktransport "github.com/tevvit/tevvit-backend/internal/modules/tracking/transport"
+	woapp "github.com/tevvit/tevvit-backend/internal/modules/workorders/application"
+	wodomain "github.com/tevvit/tevvit-backend/internal/modules/workorders/domain"
+	wotransport "github.com/tevvit/tevvit-backend/internal/modules/workorders/transport"
+	"github.com/tevvit/tevvit-backend/internal/platform/tenant"
 )
 
-// NewRouter builds the core HTTP handler with standard security headers, request recovery,
-// health/readiness probes, and initial /api/v1 endpoints aligned with contracts/openapi/openapi.v1.yaml.
+// Dependencies holds explicit constructor-injected collaborators for the HTTP router.
+type Dependencies struct {
+	Logger             *slog.Logger
+	Checker            health.ReadinessChecker
+	AuthService        *authapp.Service
+	TokenVerifier      authtransport.TokenVerifier
+	CookieSecure       bool
+	RefreshTTL         time.Duration
+	ProductTourRepo    producttourapp.Repository
+	OrgService         *orgapp.Service
+	SubService         *subapp.Service
+	CustomerService    *custapp.Service
+	WorkOrderService   *woapp.Service
+	PaymentService     *payapp.Service
+	TrackingService    *trackapp.Service
+	CORSAllowedOrigins []string
+}
+
+// NewRouter builds the core HTTP handler with safe local defaults while preserving backward compatibility.
 func NewRouter(logger *slog.Logger, checker health.ReadinessChecker) http.Handler {
+	return NewRouterWithDeps(Dependencies{
+		Logger:  logger,
+		Checker: checker,
+	})
+}
+
+// NewRouterWithDeps builds the HTTP router with standard security headers, request recovery,
+// health/readiness probes, auth endpoints, and authenticated /api/v1 module routes.
+func NewRouterWithDeps(deps Dependencies) http.Handler {
 	mux := http.NewServeMux()
 
 	healthHandler := health.Handler{
 		ServiceName: "tevvit-api",
 		Version:     "0.1.0",
-		Checker:     checker,
+		Checker:     deps.Checker,
 	}
 
 	mux.HandleFunc("GET /healthz", healthHandler.Healthz)
 	mux.HandleFunc("GET /readyz", healthHandler.Readyz)
 	mux.HandleFunc("GET /api/v1/app-config", handleAppConfig)
 
-	return withSecurityHeaders(withRecovery(logger, mux))
+	authSvc := deps.AuthService
+	tokenVerifier := deps.TokenVerifier
+	refreshTTL := deps.RefreshTTL
+	if refreshTTL <= 0 {
+		refreshTTL = 7 * 24 * time.Hour
+	}
+
+	if authSvc == nil {
+		signer, _ := security.NewJWTSigner("tevvit-local-dev-jwt-secret-change-in-production-32b", 15*time.Minute)
+		hasher := security.NewArgon2Hasher(security.DefaultArgon2Params())
+		authSvc = authapp.NewService(
+			authapp.NewInMemoryUserRepository(),
+			authapp.NewInMemorySessionRepository(),
+			hasher,
+			signer,
+			refreshTTL,
+		)
+		if tokenVerifier == nil {
+			tokenVerifier = signer
+		}
+	}
+
+	subSvc := deps.SubService
+	if subSvc == nil {
+		subSvc = subapp.NewService(subapp.NewInMemorySubscriptionRepository())
+	}
+
+	orgSvc := deps.OrgService
+	if orgSvc == nil {
+		orgSvc = orgapp.NewService(
+			orgapp.NewInMemoryOrganizationRepository(),
+			orgapp.WithSubscriptionService(subSvc),
+		)
+	}
+
+	custSvc := deps.CustomerService
+	if custSvc == nil {
+		custSvc = custapp.NewService(
+			custapp.NewInMemoryCustomerRepository(),
+			custapp.WithEntitlementsChecker(customerEntitlementsAdapter{sub: subSvc}),
+		)
+	}
+
+	woSvc := deps.WorkOrderService
+	if woSvc == nil {
+		woSvc = woapp.NewService(
+			woapp.NewInMemoryServiceCategoryRepository(),
+			woapp.NewInMemoryWorkOrderRepository(),
+			woapp.WithEntitlementsChecker(workOrderEntitlementsAdapter{sub: subSvc}),
+			woapp.WithOrganizationConfigReader(orgConfigAdapter{org: orgSvc}),
+			woapp.WithCustomerReader(customerSummaryAdapter{customers: custSvc}),
+		)
+	}
+
+	paySvc := deps.PaymentService
+	if paySvc == nil {
+		paySvc = payapp.NewService(
+			payapp.NewInMemoryPaymentRepository(),
+			payapp.WithEntitlementsChecker(paymentEntitlementsAdapter{sub: subSvc}),
+			payapp.WithWorkOrderPort(workOrderPaymentPortAdapter{wo: woSvc}),
+		)
+	}
+	woSvc.SetPaymentReader(paymentSummaryReaderAdapter{payments: paySvc})
+
+	trackSvc := deps.TrackingService
+	if trackSvc == nil {
+		woTrackAdapter := trackingWorkOrderAdapter{wo: woSvc}
+		trackSvc = trackapp.NewService(
+			trackapp.NewInMemoryTrackingRepository(),
+			woTrackAdapter,
+			trackingOrgBrandingAdapter{org: orgSvc},
+			woTrackAdapter,
+		)
+	}
+
+	authHandler := authtransport.Handler{
+		Service:      authSvc,
+		CookieSecure: deps.CookieSecure,
+		RefreshTTL:   refreshTTL,
+	}
+	orgHandler := orgtransport.Handler{
+		Service: orgSvc,
+	}
+	subHandler := subtransport.Handler{
+		Service:   subSvc,
+		OrgExists: orgSvc.Exists,
+	}
+	custHandler := custtransport.Handler{
+		Service: custSvc,
+	}
+	woHandler := wotransport.Handler{
+		Service: woSvc,
+	}
+	payHandler := paytransport.Handler{
+		Service: paySvc,
+	}
+	trackHandler := tracktransport.Handler{
+		Service: trackSvc,
+	}
+	publicTrackLimiter := tracktransport.NewPublicRateLimiter(120, time.Minute)
+
+	authenticate := authtransport.Authenticate(tokenVerifier, authSvc)
+	requireCSRF := authtransport.RequireCSRF()
+	requireShop := authtransport.RequireAudience(authdomain.AudienceShop)
+	requirePlatformAdmin := authtransport.RequireAudience(authdomain.AudiencePlatformAdmin)
+	requireBrandingWrite := authtransport.RequirePermission(authdomain.PermBrandingManage)
+	requireCustomersRead := authtransport.RequirePermission(authdomain.PermCustomersRead)
+	requireCustomersCreate := authtransport.RequirePermission(authdomain.PermCustomersCreate)
+	requireCustomersUpdate := authtransport.RequirePermission(authdomain.PermCustomersUpdate)
+	requireCategoriesManage := authtransport.RequirePermission(authdomain.PermCategoriesManage)
+	requireWorkOrdersRead := authtransport.RequirePermission(authdomain.PermWorkOrdersReadAll)
+	requireWorkOrdersCreate := authtransport.RequirePermission(authdomain.PermWorkOrdersCreate)
+	requireWorkOrdersInspect := authtransport.RequirePermission(authdomain.PermWorkOrdersInspect)
+	requireQuotationsCreate := authtransport.RequirePermission(authdomain.PermQuotationsCreate)
+	requireQuotationsManualDecision := authtransport.RequirePermission(authdomain.PermQuotationsRecordManualDecision)
+	requirePaymentsRecord := authtransport.RequirePermission(authdomain.PermPaymentsRecord)
+	requireHandoversConfirm := authtransport.RequirePermission(authdomain.PermHandoversConfirm)
+	requirePlatformOrgManage := authtransport.RequirePermission(authdomain.PermPlatformOrganizationsManage)
+	requirePlatformSubManage := authtransport.RequirePermission(authdomain.PermPlatformSubscriptionsManage)
+
+	// Public authentication endpoints
+	mux.HandleFunc("POST /api/v1/auth/login", authHandler.Login)
+	mux.HandleFunc("POST /api/v1/auth/refresh", authHandler.Refresh)
+
+	// Authenticated session & identity endpoints
+	mux.Handle("POST /api/v1/auth/logout", authenticate(requireCSRF(http.HandlerFunc(authHandler.Logout))))
+	mux.Handle("POST /api/v1/auth/logout-all", authenticate(requireCSRF(http.HandlerFunc(authHandler.LogoutAll))))
+	mux.Handle("GET /api/v1/me", authenticate(http.HandlerFunc(handleMe(authSvc, orgSvc))))
+
+	// Authenticated Shop Organizations, Branding & Entitlements endpoints
+	mux.Handle("GET /api/v1/organizations", authenticate(requireShop(http.HandlerFunc(orgHandler.ListUserOrganizations))))
+	mux.Handle("GET /api/v1/organization", authenticate(requireShop(http.HandlerFunc(orgHandler.GetOrganization))))
+	mux.Handle("PATCH /api/v1/organization", authenticate(requireCSRF(requireShop(requireBrandingWrite(http.HandlerFunc(orgHandler.UpdateOrganizationBranding))))))
+	mux.Handle("GET /api/v1/organization/entitlements", authenticate(requireShop(http.HandlerFunc(subHandler.GetOrganizationEntitlements))))
+
+	// Authenticated Shop Service Categories endpoints
+	mux.Handle("GET /api/v1/organization/service-categories", authenticate(requireShop(requireWorkOrdersRead(http.HandlerFunc(woHandler.ListServiceCategories)))))
+	mux.Handle("POST /api/v1/organization/service-categories", authenticate(requireCSRF(requireShop(requireCategoriesManage(http.HandlerFunc(woHandler.CreateServiceCategory))))))
+	mux.Handle("PATCH /api/v1/organization/service-categories/{id}", authenticate(requireCSRF(requireShop(requireCategoriesManage(http.HandlerFunc(woHandler.UpdateServiceCategory))))))
+
+	// Authenticated Shop Customers endpoints
+	mux.Handle("GET /api/v1/customers", authenticate(requireShop(requireCustomersRead(http.HandlerFunc(custHandler.ListCustomers)))))
+	mux.Handle("POST /api/v1/customers", authenticate(requireCSRF(requireShop(requireCustomersCreate(http.HandlerFunc(custHandler.CreateCustomer))))))
+	mux.Handle("GET /api/v1/customers/{id}", authenticate(requireShop(requireCustomersRead(http.HandlerFunc(custHandler.GetCustomer)))))
+	mux.Handle("PATCH /api/v1/customers/{id}", authenticate(requireCSRF(requireShop(requireCustomersUpdate(http.HandlerFunc(custHandler.UpdateCustomer))))))
+
+	// Authenticated Shop Work Orders, Inspections, Quotations, Payments, Handover & Tracking Link endpoints
+	mux.Handle("GET /api/v1/work-orders", authenticate(requireShop(requireWorkOrdersRead(http.HandlerFunc(woHandler.ListWorkOrders)))))
+	mux.Handle("POST /api/v1/work-orders", authenticate(requireCSRF(requireShop(requireWorkOrdersCreate(http.HandlerFunc(woHandler.CreateWorkOrder))))))
+	mux.Handle("GET /api/v1/work-orders/{id}", authenticate(requireShop(requireWorkOrdersRead(http.HandlerFunc(woHandler.GetWorkOrder)))))
+	mux.Handle("POST /api/v1/work-orders/{id}/transitions", authenticate(requireCSRF(requireShop(requireWorkOrdersRead(http.HandlerFunc(woHandler.TransitionWorkOrder))))))
+	mux.Handle("POST /api/v1/work-orders/{id}/inspections", authenticate(requireCSRF(requireShop(requireWorkOrdersInspect(http.HandlerFunc(woHandler.CreateInspection))))))
+	mux.Handle("POST /api/v1/work-orders/{id}/quotations", authenticate(requireCSRF(requireShop(requireQuotationsCreate(http.HandlerFunc(woHandler.CreateQuotation))))))
+	mux.Handle("POST /api/v1/quotations/{id}/responses", authenticate(requireCSRF(requireShop(requireQuotationsManualDecision(http.HandlerFunc(woHandler.RecordQuotationResponse))))))
+	mux.Handle("POST /api/v1/work-orders/{id}/payments", authenticate(requireCSRF(requireShop(requirePaymentsRecord(http.HandlerFunc(payHandler.RecordPayment))))))
+	mux.Handle("POST /api/v1/work-orders/{id}/handover", authenticate(requireCSRF(requireShop(requireHandoversConfirm(http.HandlerFunc(woHandler.RecordHandover))))))
+	mux.Handle("POST /api/v1/work-orders/{id}/tracking-link", authenticate(requireCSRF(requireShop(requireWorkOrdersRead(http.HandlerFunc(trackHandler.CreateOrRotateTrackingLink))))))
+	mux.Handle("DELETE /api/v1/work-orders/{id}/tracking-link", authenticate(requireCSRF(requireShop(requireWorkOrdersRead(http.HandlerFunc(trackHandler.RevokeTrackingLink))))))
+
+	// Public unauthenticated Customer Tracking Portal endpoints (strictly rate-limited, POST-only approval)
+	mux.Handle("GET /api/v1/public/track/{token}", publicTrackLimiter.Middleware(http.HandlerFunc(trackHandler.GetPublicTracking)))
+	mux.Handle("POST /api/v1/public/track/{token}/quotations/{quotationId}/decision", publicTrackLimiter.Middleware(http.HandlerFunc(trackHandler.SubmitPublicQuotationDecision)))
+
+	// Authenticated Tevvit Super Admin Platform Control Plane endpoints (separate platform_admin audience)
+	mux.Handle("GET /api/v1/platform/organizations", authenticate(requirePlatformAdmin(requirePlatformOrgManage(http.HandlerFunc(orgHandler.ListPlatformOrganizations)))))
+	mux.Handle("POST /api/v1/platform/organizations", authenticate(requireCSRF(requirePlatformAdmin(requirePlatformOrgManage(http.HandlerFunc(orgHandler.OnboardPlatformOrganization))))))
+	mux.Handle("GET /api/v1/platform/organizations/{id}/subscriptions", authenticate(requirePlatformAdmin(requirePlatformSubManage(http.HandlerFunc(subHandler.ListPlatformOrganizationSubscriptions)))))
+	mux.Handle("POST /api/v1/platform/organizations/{id}/subscriptions", authenticate(requireCSRF(requirePlatformAdmin(requirePlatformSubManage(http.HandlerFunc(subHandler.CreatePlatformOrganizationSubscription))))))
+
+	// Authenticated Product Tour endpoints wired to JWT/session identity
+	tourRepo := deps.ProductTourRepo
+	if tourRepo == nil {
+		tourRepo = producttourapp.NewInMemoryRepository()
+	}
+	tourHandler := producttourtransport.Handler{
+		Service: producttourapp.NewService(tourRepo),
+		ResolveIdentity: func(r *http.Request) (string, string, bool) {
+			id, ok := authtransport.IdentityFromContext(r.Context())
+			if !ok {
+				return "", "", false
+			}
+			return id.ActiveOrganizationID, id.UserID, true
+		},
+	}
+	mux.Handle("GET /api/v1/product-tours/progress", authenticate(http.HandlerFunc(tourHandler.GetProgress)))
+	mux.Handle("PUT /api/v1/product-tours/{tourId}/progress", authenticate(requireCSRF(http.HandlerFunc(tourHandler.PutProgress))))
+
+	return withRequestID(withSecurityHeaders(withCORS(deps.CORSAllowedOrigins, withRecovery(deps.Logger, mux))))
+}
+
+// withCORS enforces an explicit, credential-safe CORS origin allowlist.
+// Wildcard "*" is never accepted or echoed with Access-Control-Allow-Credentials: true.
+func withCORS(allowedOrigins []string, next http.Handler) http.Handler {
+	allowlist := make(map[string]struct{}, len(allowedOrigins))
+	for _, raw := range allowedOrigins {
+		origin := strings.TrimRight(strings.TrimSpace(raw), "/")
+		if origin == "" || origin == "*" {
+			continue
+		}
+		allowlist[origin] = struct{}{}
+	}
+
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Add("Vary", "Origin")
+
+		origin := strings.TrimRight(strings.TrimSpace(r.Header.Get("Origin")), "/")
+		if origin != "" {
+			if _, allowed := allowlist[origin]; allowed {
+				h := w.Header()
+				h.Set("Access-Control-Allow-Origin", origin)
+				h.Set("Access-Control-Allow-Credentials", "true")
+				h.Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
+				h.Set("Access-Control-Allow-Headers", "Authorization, Content-Type, X-CSRF-Token, Idempotency-Key, X-Request-ID, If-Match, X-Organization-Id")
+				h.Set("Access-Control-Expose-Headers", "X-Request-ID")
+
+				if r.Method == http.MethodOptions {
+					w.WriteHeader(http.StatusNoContent)
+					return
+				}
+			}
+		}
+
+		next.ServeHTTP(w, r)
+	})
+}
+
+type meOrganizationBootstrap struct {
+	OrganizationID     string  `json:"organization_id"`
+	Slug               string  `json:"slug"`
+	BusinessName       string  `json:"business_name"`
+	PrimaryColor       string  `json:"primary_color"`
+	SecondaryColor     string  `json:"secondary_color"`
+	AccentColor        *string `json:"accent_color,omitempty"`
+	LogoURL            *string `json:"logo_url,omitempty"`
+	Currency           string  `json:"currency"`
+	Timezone           string  `json:"timezone"`
+	Locale             string  `json:"locale"`
+	ConfigVersion      int     `json:"config_version"`
+	SubscriptionStatus string  `json:"subscription_status,omitempty"`
+	ReadOnlyMode       *bool   `json:"read_only_mode,omitempty"`
+}
+
+type meBootstrapResponse struct {
+	authapp.MeProfile
+	Organization *meOrganizationBootstrap `json:"organization,omitempty"`
+}
+
+// handleMe serves GET /api/v1/me, preserving all existing MeProfile fields and attaching an
+// optional organization branding/entitlements summary when the user has an active organization.
+func handleMe(authSvc *authapp.Service, orgSvc *orgapp.Service) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		id, ok := authtransport.IdentityFromContext(r.Context())
+		if !ok {
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			w.WriteHeader(http.StatusUnauthorized)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"error": map[string]any{
+					"code":       "UNAUTHORIZED",
+					"message":    "Authentication required.",
+					"request_id": r.Header.Get("X-Request-ID"),
+				},
+			})
+			return
+		}
+
+		profile, err := authSvc.Me(r.Context(), id)
+		if err != nil {
+			status := http.StatusInternalServerError
+			code := "INTERNAL_ERROR"
+			msg := "Unable to resolve authenticated identity."
+			switch err {
+			case authdomain.ErrInvalidToken:
+				status = http.StatusUnauthorized
+				code = "INVALID_TOKEN"
+				msg = "Authentication token is invalid."
+			case authdomain.ErrAccountInactive:
+				status = http.StatusForbidden
+				code = "ACCOUNT_INACTIVE"
+				msg = "Account is inactive."
+			}
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			w.WriteHeader(status)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"error": map[string]any{
+					"code":       code,
+					"message":    msg,
+					"request_id": r.Header.Get("X-Request-ID"),
+				},
+			})
+			return
+		}
+
+		resp := meBootstrapResponse{MeProfile: profile}
+		if orgSvc != nil && strings.TrimSpace(id.ActiveOrganizationID) != "" {
+			if boot, err := orgSvc.GetOrganizationBootstrap(r.Context(), id.ActiveOrganizationID); err == nil {
+				summary := &meOrganizationBootstrap{
+					OrganizationID: boot.Organization.ID,
+					Slug:           boot.Organization.Slug,
+					BusinessName:   boot.Organization.BusinessName,
+					PrimaryColor:   boot.Organization.Branding.PrimaryColor,
+					SecondaryColor: boot.Organization.Branding.SecondaryColor,
+					Currency:       boot.Organization.CurrencyCode,
+					Timezone:       boot.Organization.Timezone,
+					Locale:         boot.Organization.Locale,
+					ConfigVersion:  boot.Organization.Branding.BrandingVersion,
+				}
+				if boot.Organization.Branding.AccentColor != "" {
+					v := boot.Organization.Branding.AccentColor
+					summary.AccentColor = &v
+				}
+				if boot.Organization.Branding.LogoURL != "" {
+					v := boot.Organization.Branding.LogoURL
+					summary.LogoURL = &v
+				}
+				if boot.Entitlements != nil {
+					summary.SubscriptionStatus = string(boot.Entitlements.Status)
+					ro := boot.Entitlements.ReadOnlyMode
+					summary.ReadOnlyMode = &ro
+				}
+				resp.Organization = summary
+			}
+		}
+
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.WriteHeader(http.StatusOK)
+		_ = json.NewEncoder(w).Encode(resp)
+	}
 }
 
 func handleAppConfig(w http.ResponseWriter, r *http.Request) {
@@ -57,6 +436,20 @@ func handleAppConfig(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func withRequestID(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		reqID := strings.TrimSpace(r.Header.Get("X-Request-ID"))
+		if reqID == "" {
+			var b [8]byte
+			_, _ = rand.Read(b[:])
+			reqID = fmt.Sprintf("req_%x", b[:])
+			r.Header.Set("X-Request-ID", reqID)
+		}
+		w.Header().Set("X-Request-ID", reqID)
+		next.ServeHTTP(w, r)
+	})
+}
+
 func withSecurityHeaders(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Content-Type-Options", "nosniff")
@@ -86,4 +479,91 @@ func withRecovery(logger *slog.Logger, next http.Handler) http.Handler {
 		}()
 		next.ServeHTTP(w, r)
 	})
+}
+
+type customerEntitlementsAdapter struct {
+	sub *subapp.Service
+}
+
+func (a customerEntitlementsAdapter) CheckWriteAllowed(ctx context.Context, organizationID string) error {
+	if a.sub == nil {
+		return nil
+	}
+	ent, err := a.sub.ResolveEntitlements(ctx, organizationID)
+	if err != nil {
+		if errors.Is(err, subdomain.ErrAgreementNotFound) {
+			return nil
+		}
+		return err
+	}
+	if !ent.CanWriteOperations() {
+		return custdomain.ErrSubscriptionReadOnly
+	}
+	return nil
+}
+
+type workOrderEntitlementsAdapter struct {
+	sub *subapp.Service
+}
+
+func (a workOrderEntitlementsAdapter) CheckWriteAllowed(ctx context.Context, organizationID string) error {
+	if a.sub == nil {
+		return nil
+	}
+	ent, err := a.sub.ResolveEntitlements(ctx, organizationID)
+	if err != nil {
+		if errors.Is(err, subdomain.ErrAgreementNotFound) {
+			return nil
+		}
+		return err
+	}
+	if !ent.CanWriteOperations() {
+		return wodomain.ErrSubscriptionReadOnly
+	}
+	return nil
+}
+
+type orgConfigAdapter struct {
+	org *orgapp.Service
+}
+
+func (a orgConfigAdapter) GetReferenceConfig(ctx context.Context, organizationID string) (woapp.ReferenceConfig, error) {
+	if a.org == nil {
+		return woapp.ReferenceConfig{}, nil
+	}
+	org, err := a.org.GetOrganization(ctx, organizationID)
+	if err != nil {
+		return woapp.ReferenceConfig{}, err
+	}
+	return woapp.ReferenceConfig{
+		Format: tenant.ReferenceFormat{
+			Prefix:      org.RefPrefix,
+			Padding:     org.RefPadding,
+			IncludeYear: org.RefIncludeYear,
+		},
+		CurrencyCode: org.CurrencyCode,
+	}, nil
+}
+
+type customerSummaryAdapter struct {
+	customers *custapp.Service
+}
+
+func (a customerSummaryAdapter) GetCustomerSummary(ctx context.Context, organizationID, customerID string) (*woapp.CustomerSummary, error) {
+	if a.customers == nil {
+		return nil, nil
+	}
+	c, err := a.customers.GetCustomer(ctx, organizationID, customerID)
+	if err != nil {
+		if errors.Is(err, custdomain.ErrCustomerNotFound) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	return &woapp.CustomerSummary{
+		ID:              c.ID,
+		FullName:        c.FullName,
+		Phone:           c.PhoneE164,
+		WhatsAppConsent: c.WhatsAppConsent,
+	}, nil
 }

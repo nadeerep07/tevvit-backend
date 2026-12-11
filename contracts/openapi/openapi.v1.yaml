@@ -1,10 +1,11 @@
 openapi: 3.1.0
 info:
   title: Tevvit Service Operations Management Platform API
-  version: 1.0.0
+  version: 1.1.0
   description: >-
     Authoritative REST API contract (/api/v1) for Tevvit Shop Web, Owner Admin,
     Tevvit Super Admin, and Flutter Android/iOS applications.
+    All changes within /api/v1 are strictly additive and backward-compatible.
   contact:
     name: Tevvit Engineering
     url: https://tevvit.com
@@ -16,9 +17,31 @@ servers:
     description: Production (Pending Approval)
 security:
   - BearerAuth: []
+tags:
+  - name: Health
+    description: Process liveness and readiness probes
+  - name: AppConfig
+    description: Mobile and web client version policy and maintenance state
+  - name: Auth
+    description: Authentication, token rotation, session revocation, and active identity
+  - name: Organizations
+    description: Tenant organization details, branding, entitlements, staff, and service categories
+  - name: Customers
+    description: Tenant customer directory and communication consent
+  - name: WorkOrders
+    description: Work order intake, transitions, inspections, quotations, payments, handover, and attachments
+  - name: Platform
+    description: Tevvit Super Admin control plane (separate platform_admin token scope)
+  - name: Webhooks
+    description: HMAC-verified inbound provider webhooks
+  - name: ProductTours
+    description: Role-based guided product tour progress persistence
+
 paths:
   /healthz:
     get:
+      tags: [Health]
+      operationId: getHealthz
       summary: Process liveness probe
       security: []
       responses:
@@ -28,8 +51,11 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/HealthResponse'
+
   /readyz:
     get:
+      tags: [Health]
+      operationId: getReadyz
       summary: Service readiness probe (database & dependencies)
       security: []
       responses:
@@ -45,8 +71,11 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
+
   /api/v1/app-config:
     get:
+      tags: [AppConfig]
+      operationId: getAppConfig
       summary: Mobile & client version compatibility configuration
       security: []
       parameters:
@@ -54,8 +83,7 @@ paths:
           in: query
           required: true
           schema:
-            type: string
-            enum: [android, ios, web]
+            $ref: '#/components/schemas/ClientPlatform'
       responses:
         '200':
           description: Platform release configuration
@@ -63,8 +91,13 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/AppConfigResponse'
+        '400':
+          $ref: '#/components/responses/Error'
+
   /api/v1/auth/login:
     post:
+      tags: [Auth]
+      operationId: login
       summary: Authenticate shop user or platform administrator
       security: []
       requestBody:
@@ -75,17 +108,31 @@ paths:
               $ref: '#/components/schemas/LoginRequest'
       responses:
         '200':
-          description: Authenticated session established
+          description: Authenticated session established (or MFA challenge required)
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/AuthResponse'
+        '400':
+          $ref: '#/components/responses/Error'
         '401':
           $ref: '#/components/responses/Error'
+        '429':
+          $ref: '#/components/responses/Error'
+
   /api/v1/auth/refresh:
     post:
+      tags: [Auth]
+      operationId: refreshAuth
       summary: Rotate refresh token and issue a new short-lived access JWT
       security: []
+      requestBody:
+        required: false
+        description: Optional JSON body for mobile clients; web clients authenticate via HttpOnly refresh cookie.
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RefreshTokenRequest'
       responses:
         '200':
           description: Rotated token pair
@@ -95,38 +142,69 @@ paths:
                 $ref: '#/components/schemas/AuthResponse'
         '401':
           $ref: '#/components/responses/Error'
+
   /api/v1/auth/logout:
     post:
+      tags: [Auth]
+      operationId: logout
       summary: Revoke current session
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/LogoutRequest'
       responses:
         '204':
           description: Logged out
+        '401':
+          $ref: '#/components/responses/Error'
+
+  /api/v1/auth/logout-all:
+    post:
+      tags: [Auth]
+      operationId: logoutAll
+      summary: Revoke all active sessions for the authenticated user across devices
+      responses:
+        '204':
+          description: All sessions revoked
+        '401':
+          $ref: '#/components/responses/Error'
+
   /api/v1/me:
     get:
-      summary: Return authenticated user profile, active organization, and permissions
+      tags: [Auth]
+      operationId: getMe
+      summary: Return authenticated user profile, active organization, memberships, and permissions
       responses:
         '200':
           description: Current identity
           content:
             application/json:
               schema:
-                type: object
-                properties:
-                  user_id: { type: string, format: uuid }
-                  email: { type: string, format: email }
-                  full_name: { type: string }
-                  active_organization_id: { type: string, format: uuid, nullable: true }
-                  permissions:
-                    type: array
-                    items: { type: string }
+                $ref: '#/components/schemas/MeResponse'
+        '401':
+          $ref: '#/components/responses/Error'
+
   /api/v1/organizations:
     get:
+      tags: [Organizations]
+      operationId: listOrganizations
       summary: List organizations the authenticated user belongs to
       responses:
         '200':
           description: Authorized organizations
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OrganizationSummaryList'
+        '401':
+          $ref: '#/components/responses/Error'
+
   /api/v1/organization:
     get:
+      tags: [Organizations]
+      operationId: getOrganization
       summary: Get active organization details and dynamic branding configuration
       responses:
         '200':
@@ -135,14 +213,318 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/OrganizationBranding'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+    patch:
+      tags: [Organizations]
+      operationId: updateOrganizationBranding
+      summary: Update active organization branding and operational preferences (Shop Owner only)
+      parameters:
+        - $ref: '#/components/parameters/IfMatch'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpdateOrganizationBrandingRequest'
+      responses:
+        '200':
+          description: Updated organization branding
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OrganizationBranding'
+        '400':
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '409':
+          $ref: '#/components/responses/Error'
+
+  /api/v1/organization/entitlements:
+    get:
+      tags: [Organizations]
+      operationId: getOrganizationEntitlements
+      summary: Get active subscription status, feature entitlements, and usage limits
+      responses:
+        '200':
+          description: Active organization entitlements and limits
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SubscriptionEntitlements'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+
+  /api/v1/organization/staff:
+    get:
+      tags: [Organizations]
+      operationId: listOrganizationStaff
+      summary: List staff members and pending invitations for the active organization
+      parameters:
+        - name: role_key
+          in: query
+          schema:
+            $ref: '#/components/schemas/TenantRoleKey'
+        - name: status
+          in: query
+          schema:
+            $ref: '#/components/schemas/MembershipStatus'
+        - $ref: '#/components/parameters/SearchQuery'
+        - $ref: '#/components/parameters/Cursor'
+        - $ref: '#/components/parameters/Limit'
+      responses:
+        '200':
+          description: Paginated staff members
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StaffMemberListResponse'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+    post:
+      tags: [Organizations]
+      operationId: inviteOrganizationStaff
+      summary: Invite a staff member to the active organization
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/InviteStaffRequest'
+      responses:
+        '201':
+          description: Staff invitation created
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StaffMember'
+        '400':
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '409':
+          $ref: '#/components/responses/Error'
+
+  /api/v1/organization/service-categories:
+    get:
+      tags: [Organizations]
+      operationId: listServiceCategories
+      summary: List service categories configured for the active organization
+      parameters:
+        - name: is_active
+          in: query
+          schema: { type: boolean }
+        - $ref: '#/components/parameters/SearchQuery'
+        - $ref: '#/components/parameters/Cursor'
+        - $ref: '#/components/parameters/Limit'
+      responses:
+        '200':
+          description: Paginated service categories
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ServiceCategoryListResponse'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+    post:
+      tags: [Organizations]
+      operationId: createServiceCategory
+      summary: Create a new service category for the active organization
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateServiceCategoryRequest'
+      responses:
+        '201':
+          description: Service category created
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ServiceCategory'
+        '400':
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '409':
+          $ref: '#/components/responses/Error'
+
+  /api/v1/organization/service-categories/{id}:
+    patch:
+      tags: [Organizations]
+      operationId: updateServiceCategory
+      summary: Update an existing service category
+      parameters:
+        - $ref: '#/components/parameters/ResourceID'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpdateServiceCategoryRequest'
+      responses:
+        '200':
+          description: Service category updated
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ServiceCategory'
+        '400':
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+        '409':
+          $ref: '#/components/responses/Error'
+
+  /api/v1/customers:
+    get:
+      tags: [Customers]
+      operationId: listCustomers
+      summary: Search and list customers for the active organization
+      parameters:
+        - $ref: '#/components/parameters/SearchQuery'
+        - name: phone
+          in: query
+          description: E.164 phone filter
+          schema: { type: string }
+        - $ref: '#/components/parameters/Cursor'
+        - $ref: '#/components/parameters/Limit'
+      responses:
+        '200':
+          description: Paginated customers
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CustomerListResponse'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+    post:
+      tags: [Customers]
+      operationId: createCustomer
+      summary: Register a new customer in the active organization
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateCustomerRequest'
+      responses:
+        '201':
+          description: Customer created
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Customer'
+        '400':
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '409':
+          $ref: '#/components/responses/Error'
+
+  /api/v1/customers/{id}:
+    get:
+      tags: [Customers]
+      operationId: getCustomer
+      summary: Retrieve customer profile by ID
+      parameters:
+        - $ref: '#/components/parameters/ResourceID'
+      responses:
+        '200':
+          description: Customer profile
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Customer'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+    patch:
+      tags: [Customers]
+      operationId: updateCustomer
+      summary: Update customer contact details or communication consent
+      parameters:
+        - $ref: '#/components/parameters/ResourceID'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpdateCustomerRequest'
+      responses:
+        '200':
+          description: Customer updated
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Customer'
+        '400':
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+        '409':
+          $ref: '#/components/responses/Error'
+
   /api/v1/work-orders:
     get:
+      tags: [WorkOrders]
+      operationId: listWorkOrders
       summary: List work orders for the active organization
       parameters:
         - name: status
           in: query
           schema:
             $ref: '#/components/schemas/WorkOrderStatus'
+        - name: payment_status
+          in: query
+          schema:
+            $ref: '#/components/schemas/PaymentStatus'
+        - name: customer_id
+          in: query
+          schema: { type: string, format: uuid }
+        - name: category_id
+          in: query
+          schema: { type: string, format: uuid }
+        - name: assigned_technician_id
+          in: query
+          schema: { type: string, format: uuid }
         - name: q
           in: query
           schema: { type: string }
@@ -155,7 +537,17 @@ paths:
       responses:
         '200':
           description: Paginated work orders
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WorkOrderListResponse'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
     post:
+      tags: [WorkOrders]
+      operationId: createWorkOrder
       summary: Register a new work order with atomic custom reference ID
       parameters:
         - $ref: '#/components/parameters/IdempotencyKey'
@@ -174,9 +566,18 @@ paths:
                 $ref: '#/components/schemas/WorkOrder'
         '400':
           $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '409':
+          $ref: '#/components/responses/Error'
+
   /api/v1/work-orders/{id}:
     get:
-      summary: Retrieve full work order detail, quotations, payments, and history
+      tags: [WorkOrders]
+      operationId: getWorkOrder
+      summary: Retrieve full work order detail, inspections, quotations, payments, handover, and timeline
       parameters:
         - $ref: '#/components/parameters/ResourceID'
       responses:
@@ -185,11 +586,18 @@ paths:
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/WorkOrder'
+                $ref: '#/components/schemas/WorkOrderDetail'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
         '404':
           $ref: '#/components/responses/Error'
+
   /api/v1/work-orders/{id}/transitions:
     post:
+      tags: [WorkOrders]
+      operationId: transitionWorkOrder
       summary: Execute an explicit server-validated work order state transition
       parameters:
         - $ref: '#/components/parameters/ResourceID'
@@ -199,13 +607,7 @@ paths:
         content:
           application/json:
             schema:
-              type: object
-              required: [action, expected_version]
-              properties:
-                action: { type: string }
-                expected_version: { type: integer, minimum: 1 }
-                reason: { type: string }
-                notes: { type: string }
+              $ref: '#/components/schemas/WorkOrderTransitionRequest'
       responses:
         '200':
           description: Transition applied
@@ -213,92 +615,467 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/WorkOrder'
+        '400':
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
         '409':
           $ref: '#/components/responses/Error'
+
+  /api/v1/work-orders/{id}/inspections:
+    post:
+      tags: [WorkOrders]
+      operationId: createWorkOrderInspection
+      summary: Record technician diagnostic findings and repair feasibility for a work order
+      parameters:
+        - $ref: '#/components/parameters/ResourceID'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateInspectionRequest'
+      responses:
+        '201':
+          description: Inspection recorded
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WorkOrderInspection'
+        '400':
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+        '409':
+          $ref: '#/components/responses/Error'
+
   /api/v1/work-orders/{id}/quotations:
     post:
+      tags: [WorkOrders]
+      operationId: createWorkOrderQuotation
       summary: Create initial or revised quotation version
       parameters:
         - $ref: '#/components/parameters/ResourceID'
         - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateQuotationRequest'
       responses:
         '201':
           description: Quotation created
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Quotation'
+        '400':
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+        '409':
+          $ref: '#/components/responses/Error'
+
   /api/v1/quotations/{id}/responses:
     post:
+      tags: [WorkOrders]
+      operationId: recordQuotationResponse
       summary: Record staff-verified manual customer approval or rejection
       parameters:
         - $ref: '#/components/parameters/ResourceID'
         - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RecordQuotationResponseRequest'
       responses:
         '200':
           description: Quotation decision recorded
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/QuotationResponseRecord'
+        '400':
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+        '409':
+          $ref: '#/components/responses/Error'
+
   /api/v1/work-orders/{id}/payments:
     post:
+      tags: [WorkOrders]
+      operationId: recordWorkOrderPayment
       summary: Record a full or partial customer payment (idempotent)
       parameters:
         - $ref: '#/components/parameters/ResourceID'
         - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RecordPaymentRequest'
       responses:
         '201':
           description: Payment recorded
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Payment'
+        '400':
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+        '409':
+          $ref: '#/components/responses/Error'
+
   /api/v1/work-orders/{id}/handover:
     post:
+      tags: [WorkOrders]
+      operationId: recordWorkOrderHandover
       summary: Record physical item handover or non-repairable return
       parameters:
         - $ref: '#/components/parameters/ResourceID'
         - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RecordHandoverRequest'
       responses:
         '201':
           description: Handover recorded
-  /api/v1/platform/organizations:
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Handover'
+        '400':
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+        '409':
+          $ref: '#/components/responses/Error'
+
+  /api/v1/work-orders/{id}/attachments/presign:
     post:
+      tags: [WorkOrders]
+      operationId: presignWorkOrderAttachment
+      summary: Generate a tenant-scoped presigned S3 upload URL for a work order attachment
+      parameters:
+        - $ref: '#/components/parameters/ResourceID'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PresignAttachmentRequest'
+      responses:
+        '201':
+          description: Presigned upload instructions issued
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PresignAttachmentResponse'
+        '400':
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+
+  /api/v1/platform/organizations:
+    get:
+      tags: [Platform]
+      operationId: listPlatformOrganizations
+      summary: List all onboarded tenant organizations (Super Admin only)
+      parameters:
+        - name: status
+          in: query
+          schema:
+            $ref: '#/components/schemas/OrganizationStatus'
+        - name: provisioning_status
+          in: query
+          schema:
+            $ref: '#/components/schemas/ProvisioningStatus'
+        - $ref: '#/components/parameters/SearchQuery'
+        - $ref: '#/components/parameters/Cursor'
+        - $ref: '#/components/parameters/Limit'
+      responses:
+        '200':
+          description: Paginated tenant organizations
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PlatformOrganizationListResponse'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+    post:
+      tags: [Platform]
+      operationId: onboardPlatformOrganization
       summary: Onboard and provision a new tenant organization (Super Admin only)
       parameters:
         - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/OnboardOrganizationRequest'
       responses:
         '201':
           description: Organization created and provisioning initiated
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PlatformOrganizationResponse'
+        '400':
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '409':
+          $ref: '#/components/responses/Error'
+
+  /api/v1/platform/organizations/{id}/subscriptions:
+    get:
+      tags: [Platform]
+      operationId: listPlatformOrganizationSubscriptions
+      summary: List custom negotiated subscription agreements for a tenant organization (Super Admin only)
+      parameters:
+        - $ref: '#/components/parameters/ResourceID'
+        - $ref: '#/components/parameters/Cursor'
+        - $ref: '#/components/parameters/Limit'
+      responses:
+        '200':
+          description: Paginated subscription agreements
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SubscriptionAgreementListResponse'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+    post:
+      tags: [Platform]
+      operationId: createPlatformOrganizationSubscription
+      summary: Create a custom negotiated subscription agreement snapshot for a tenant organization (Super Admin only)
+      parameters:
+        - $ref: '#/components/parameters/ResourceID'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateSubscriptionAgreementRequest'
+      responses:
+        '201':
+          description: Subscription agreement created
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SubscriptionAgreement'
+        '400':
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+        '409':
+          $ref: '#/components/responses/Error'
+
+  /api/v1/platform/organizations/{id}/billing-records:
+    get:
+      tags: [Platform]
+      operationId: listPlatformOrganizationBillingRecords
+      summary: List manual invoices, payments, and credit notes for a tenant organization (Super Admin only)
+      parameters:
+        - $ref: '#/components/parameters/ResourceID'
+        - name: record_type
+          in: query
+          schema:
+            $ref: '#/components/schemas/BillingRecordType'
+        - name: status
+          in: query
+          schema:
+            $ref: '#/components/schemas/BillingRecordStatus'
+        - $ref: '#/components/parameters/Cursor'
+        - $ref: '#/components/parameters/Limit'
+      responses:
+        '200':
+          description: Paginated manual billing records
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BillingRecordListResponse'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+    post:
+      tags: [Platform]
+      operationId: createPlatformOrganizationBillingRecord
+      summary: Record a manual invoice, subscription payment, or credit note (Super Admin only)
+      parameters:
+        - $ref: '#/components/parameters/ResourceID'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateBillingRecordRequest'
+      responses:
+        '201':
+          description: Billing record created
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BillingRecord'
+        '400':
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+        '409':
+          $ref: '#/components/responses/Error'
+
+  /api/v1/platform/app-versions:
+    get:
+      tags: [Platform]
+      operationId: listPlatformAppVersions
+      summary: List mobile and web release compatibility policies (Super Admin only)
+      parameters:
+        - name: platform
+          in: query
+          schema:
+            $ref: '#/components/schemas/ClientPlatform'
+      responses:
+        '200':
+          description: Release version policies
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PlatformAppVersionListResponse'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+    post:
+      tags: [Platform]
+      operationId: upsertPlatformAppVersion
+      summary: Create or publish an Android, iOS, or Web version compatibility policy (Super Admin only)
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpsertAppVersionRequest'
+      responses:
+        '201':
+          description: App version policy saved
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PlatformAppVersion'
+        '400':
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+
   /api/v1/webhooks/whatsapp:
     get:
+      tags: [Webhooks]
+      operationId: verifyWhatsAppWebhook
       summary: Meta WhatsApp webhook challenge verification
       security: []
       responses:
         '200':
           description: Challenge echoed
     post:
+      tags: [Webhooks]
+      operationId: receiveWhatsAppWebhook
       summary: Receive HMAC-signed Meta WhatsApp delivery and quick-reply events
       security: []
       responses:
         '200':
           description: Webhook acknowledged
+
   /api/v1/product-tours/progress:
     get:
+      tags: [ProductTours]
+      operationId: listProductTourProgress
       summary: List authenticated user's Product Tour progress for the active organization
       parameters:
         - name: app_id
           in: query
           required: false
           schema:
-            type: string
-            enum: [shop_web, owner_admin, super_admin, mobile]
+            $ref: '#/components/schemas/ProductTourAppId'
       responses:
         '200':
           description: User's versioned walkthrough progress records
           content:
             application/json:
               schema:
-                type: object
-                required: [items]
-                properties:
-                  items:
-                    type: array
-                    items:
-                      $ref: '#/components/schemas/ProductTourProgress'
+                $ref: '#/components/schemas/ProductTourProgressListResponse'
         '401':
           $ref: '#/components/responses/Error'
+
   /api/v1/product-tours/{tourId}/progress:
     put:
+      tags: [ProductTours]
+      operationId: upsertProductTourProgress
       summary: Idempotently record or update authenticated user's Product Tour progress
       parameters:
         - name: tourId
@@ -324,12 +1101,14 @@ paths:
           $ref: '#/components/responses/Error'
         '401':
           $ref: '#/components/responses/Error'
+
 components:
   securitySchemes:
     BearerAuth:
       type: http
       scheme: bearer
       bearerFormat: JWT
+
   parameters:
     ResourceID:
       name: id
@@ -342,9 +1121,41 @@ components:
       name: Idempotency-Key
       in: header
       required: false
+      description: Client-generated UUIDv4/v7 key for safe retry of state-mutating operations.
       schema:
         type: string
         format: uuid
+    IfMatch:
+      name: If-Match
+      in: header
+      required: false
+      description: Optimistic concurrency token (entity version or ETag).
+      schema:
+        type: string
+    Cursor:
+      name: cursor
+      in: query
+      required: false
+      description: Opaque cursor returned by the previous page's `page.next_cursor`.
+      schema:
+        type: string
+    Limit:
+      name: limit
+      in: query
+      required: false
+      schema:
+        type: integer
+        minimum: 1
+        maximum: 100
+        default: 25
+    SearchQuery:
+      name: q
+      in: query
+      required: false
+      description: Free-text search query.
+      schema:
+        type: string
+
   responses:
     Error:
       description: Standard Tevvit API error envelope
@@ -352,7 +1163,11 @@ components:
         application/json:
           schema:
             $ref: '#/components/schemas/ErrorResponse'
+
   schemas:
+    # -------------------------------------------------------------------------
+    # Common & Infrastructure Schemas
+    # -------------------------------------------------------------------------
     HealthResponse:
       type: object
       required: [status, service, timestamp]
@@ -361,6 +1176,13 @@ components:
         service: { type: string }
         version: { type: string }
         timestamp: { type: string, format: date-time }
+
+    ErrorDetail:
+      type: object
+      properties:
+        field: { type: string }
+        issue: { type: string }
+
     ErrorResponse:
       type: object
       required: [error]
@@ -369,40 +1191,43 @@ components:
           type: object
           required: [code, message, request_id]
           properties:
-            code: { type: string }
+            code: { type: string, example: INVALID_STATE_TRANSITION }
             message: { type: string }
             request_id: { type: string }
             details:
               type: array
               items:
-                type: object
-                properties:
-                  field: { type: string }
-                  issue: { type: string }
+                $ref: '#/components/schemas/ErrorDetail'
+
+    CursorPageMeta:
+      type: object
+      required: [limit, has_more]
+      properties:
+        limit: { type: integer, minimum: 1, maximum: 100, example: 25 }
+        next_cursor: { type: string, nullable: true }
+        has_more: { type: boolean }
+        total_estimate: { type: integer, format: int64, nullable: true }
+
     Money:
       type: object
       required: [amount_minor, currency]
       properties:
         amount_minor: { type: integer, format: int64, example: 15000 }
         currency: { type: string, minLength: 3, maxLength: 3, example: AED }
-    LoginRequest:
-      type: object
-      required: [email, password]
-      properties:
-        email: { type: string, format: email }
-        password: { type: string, minLength: 8 }
-    AuthResponse:
-      type: object
-      required: [access_token, expires_in_seconds]
-      properties:
-        access_token: { type: string }
-        refresh_token: { type: string, description: Returned for mobile clients; web uses HttpOnly cookie }
-        expires_in_seconds: { type: integer }
+
+    ClientPlatform:
+      type: string
+      enum: [android, ios, web]
+
+    # -------------------------------------------------------------------------
+    # App Config
+    # -------------------------------------------------------------------------
     AppConfigResponse:
       type: object
       required: [platform, latest_version, minimum_supported_version, force_update, maintenance_mode]
       properties:
-        platform: { type: string, enum: [android, ios, web] }
+        platform:
+          $ref: '#/components/schemas/ClientPlatform'
         latest_version: { type: string, example: "1.0.0+1" }
         minimum_supported_version: { type: string, example: "1.0.0+1" }
         recommended_update: { type: boolean }
@@ -410,19 +1235,375 @@ components:
         maintenance_mode: { type: boolean }
         update_message: { type: string }
         store_url: { type: string, format: uri }
+
+    # -------------------------------------------------------------------------
+    # Authentication & Identity
+    # -------------------------------------------------------------------------
+    AuthAudience:
+      type: string
+      enum: [shop, platform_admin]
+
+    TenantRoleKey:
+      type: string
+      enum: [owner, manager, technician, receptionist]
+
+    MembershipStatus:
+      type: string
+      enum: [INVITED, ACTIVE, SUSPENDED, REVOKED]
+
+    LoginRequest:
+      type: object
+      required: [email, password]
+      properties:
+        email: { type: string, format: email }
+        password: { type: string, minLength: 8 }
+        audience:
+          $ref: '#/components/schemas/AuthAudience'
+        organization_id:
+          type: string
+          format: uuid
+          description: Optional target organization when a user belongs to multiple organizations.
+        mfa_code:
+          type: string
+          minLength: 6
+          maxLength: 10
+          description: Optional TOTP/recovery code when MFA is enabled.
+        mfa_challenge_token:
+          type: string
+          description: Optional challenge token returned by an initial password step when MFA is required.
+        device_name:
+          type: string
+          description: Optional client device label for session auditing.
+
+    RefreshTokenRequest:
+      type: object
+      properties:
+        refresh_token:
+          type: string
+          description: Refresh token for mobile clients; omitted by web clients using HttpOnly cookies.
+        organization_id:
+          type: string
+          format: uuid
+          description: Optional organization switch target during refresh.
+
+    LogoutRequest:
+      type: object
+      properties:
+        refresh_token:
+          type: string
+          description: Optional refresh token for mobile clients.
+
+    AuthResponse:
+      type: object
+      required: [access_token, expires_in_seconds]
+      properties:
+        access_token: { type: string }
+        refresh_token: { type: string, description: Returned for mobile clients; web uses HttpOnly cookie }
+        expires_in_seconds: { type: integer }
+        token_type: { type: string, example: Bearer }
+        mfa_required: { type: boolean }
+        mfa_challenge_token: { type: string, nullable: true }
+        user:
+          $ref: '#/components/schemas/MeResponse'
+
+    OrganizationMembershipSummary:
+      type: object
+      required: [organization_id, business_name, role_key, status]
+      properties:
+        organization_id: { type: string, format: uuid }
+        slug: { type: string }
+        business_name: { type: string }
+        role_key:
+          $ref: '#/components/schemas/TenantRoleKey'
+        status:
+          $ref: '#/components/schemas/MembershipStatus'
+        logo_url: { type: string, format: uri, nullable: true }
+
+    MeResponse:
+      type: object
+      required: [user_id, email, full_name, permissions]
+      properties:
+        user_id: { type: string, format: uuid }
+        email: { type: string, format: email }
+        full_name: { type: string }
+        audience:
+          $ref: '#/components/schemas/AuthAudience'
+        active_organization_id: { type: string, format: uuid, nullable: true }
+        role_key: { type: string, nullable: true }
+        mfa_enabled: { type: boolean }
+        permissions:
+          type: array
+          items: { type: string }
+        memberships:
+          type: array
+          items:
+            $ref: '#/components/schemas/OrganizationMembershipSummary'
+
+    # -------------------------------------------------------------------------
+    # Organizations, Branding, Entitlements, Staff & Service Categories
+    # -------------------------------------------------------------------------
+    OrganizationStatus:
+      type: string
+      enum: [ACTIVE, READ_ONLY, SUSPENDED, ARCHIVED]
+
+    ProvisioningStatus:
+      type: string
+      enum: [PENDING, PROVISIONING, READY, FAILED]
+
+    OrganizationSummary:
+      type: object
+      required: [organization_id, business_name, status, role_key]
+      properties:
+        organization_id: { type: string, format: uuid }
+        slug: { type: string }
+        business_name: { type: string }
+        status:
+          $ref: '#/components/schemas/OrganizationStatus'
+        role_key:
+          $ref: '#/components/schemas/TenantRoleKey'
+        logo_url: { type: string, format: uri, nullable: true }
+        primary_color: { type: string, pattern: '^#[0-9A-Fa-f]{6}$' }
+        currency: { type: string, minLength: 3, maxLength: 3, example: AED }
+        timezone: { type: string, example: Asia/Dubai }
+
+    OrganizationSummaryList:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/OrganizationSummary'
+
     OrganizationBranding:
       type: object
       required: [organization_id, business_name, primary_color, secondary_color, config_version]
       properties:
         organization_id: { type: string, format: uuid }
+        slug: { type: string }
         business_name: { type: string }
         logo_url: { type: string, format: uri, nullable: true }
         primary_color: { type: string, pattern: '^#[0-9A-Fa-f]{6}$', example: '#4F46E5' }
         secondary_color: { type: string, pattern: '^#[0-9A-Fa-f]{6}$', example: '#818CF8' }
         accent_color: { type: string, pattern: '^#[0-9A-Fa-f]{6}$', nullable: true }
-        currency: { type: string, example: AED }
+        country_code: { type: string, minLength: 2, maxLength: 2, example: AE }
+        currency: { type: string, minLength: 3, maxLength: 3, example: AED }
         timezone: { type: string, example: Asia/Dubai }
+        locale: { type: string, example: en-AE }
+        reference_prefix: { type: string, example: AME }
+        whatsapp_enabled: { type: boolean }
         config_version: { type: integer }
+        updated_at: { type: string, format: date-time }
+
+    UpdateOrganizationBrandingRequest:
+      type: object
+      properties:
+        business_name: { type: string, minLength: 2, maxLength: 120 }
+        logo_url: { type: string, format: uri, nullable: true }
+        primary_color: { type: string, pattern: '^#[0-9A-Fa-f]{6}$' }
+        secondary_color: { type: string, pattern: '^#[0-9A-Fa-f]{6}$' }
+        accent_color: { type: string, pattern: '^#[0-9A-Fa-f]{6}$', nullable: true }
+        timezone: { type: string }
+        locale: { type: string }
+        reference_prefix: { type: string, minLength: 2, maxLength: 10 }
+        expected_config_version: { type: integer, minimum: 1 }
+
+    SubscriptionStatus:
+      type: string
+      enum: [TRIAL, ACTIVE, GRACE_PERIOD, EXPIRED, SUSPENDED, CANCELLED]
+
+    UsageLimitItem:
+      type: object
+      required: [limit_key, used]
+      properties:
+        limit_key: { type: string, example: max_active_staff }
+        max_value: { type: integer, format: int64, nullable: true }
+        used: { type: integer, format: int64 }
+
+    SubscriptionEntitlements:
+      type: object
+      required: [organization_id, subscription_status, read_only_mode, features, usage_limits]
+      properties:
+        organization_id: { type: string, format: uuid }
+        plan_name: { type: string, example: Custom Launch UAE }
+        subscription_status:
+          $ref: '#/components/schemas/SubscriptionStatus'
+        read_only_mode: { type: boolean }
+        starts_at: { type: string, format: date-time, nullable: true }
+        ends_at: { type: string, format: date-time, nullable: true }
+        grace_ends_at: { type: string, format: date-time, nullable: true }
+        features:
+          type: object
+          additionalProperties: { type: boolean }
+          description: Map of feature keys (e.g., whatsapp_automation, custom_branding, data_export) to enabled boolean.
+        usage_limits:
+          type: array
+          items:
+            $ref: '#/components/schemas/UsageLimitItem'
+
+    StaffSummary:
+      type: object
+      required: [user_id, full_name]
+      properties:
+        user_id: { type: string, format: uuid }
+        full_name: { type: string }
+        email: { type: string, format: email }
+        role_key:
+          $ref: '#/components/schemas/TenantRoleKey'
+
+    StaffMember:
+      type: object
+      required: [membership_id, user_id, email, full_name, role_key, status, created_at]
+      properties:
+        membership_id: { type: string, format: uuid }
+        user_id: { type: string, format: uuid }
+        email: { type: string, format: email }
+        full_name: { type: string }
+        phone: { type: string, nullable: true }
+        role_key:
+          $ref: '#/components/schemas/TenantRoleKey'
+        status:
+          $ref: '#/components/schemas/MembershipStatus'
+        invited_at: { type: string, format: date-time, nullable: true }
+        accepted_at: { type: string, format: date-time, nullable: true }
+        created_at: { type: string, format: date-time }
+
+    StaffMemberListResponse:
+      type: object
+      required: [items, page]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/StaffMember'
+        page:
+          $ref: '#/components/schemas/CursorPageMeta'
+
+    InviteStaffRequest:
+      type: object
+      required: [email, full_name, role_key]
+      properties:
+        email: { type: string, format: email }
+        full_name: { type: string, minLength: 2, maxLength: 120 }
+        phone: { type: string, description: E.164 phone number }
+        role_key:
+          $ref: '#/components/schemas/TenantRoleKey'
+
+    ServiceCategorySummary:
+      type: object
+      required: [id, name, code]
+      properties:
+        id: { type: string, format: uuid }
+        name: { type: string, example: Home Appliances }
+        code: { type: string, example: APPLIANCE }
+
+    ServiceCategory:
+      type: object
+      required: [id, name, code, is_active, created_at]
+      properties:
+        id: { type: string, format: uuid }
+        name: { type: string, example: Home Appliances }
+        code: { type: string, example: APPLIANCE }
+        description: { type: string, nullable: true }
+        custom_fields_schema:
+          type: object
+          additionalProperties: true
+          description: Optional JSON schema describing category-specific intake fields.
+        is_active: { type: boolean }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+
+    ServiceCategoryListResponse:
+      type: object
+      required: [items, page]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/ServiceCategory'
+        page:
+          $ref: '#/components/schemas/CursorPageMeta'
+
+    CreateServiceCategoryRequest:
+      type: object
+      required: [name, code]
+      properties:
+        name: { type: string, minLength: 2, maxLength: 100 }
+        code: { type: string, minLength: 2, maxLength: 32 }
+        description: { type: string, maxLength: 500 }
+        custom_fields_schema: { type: object, additionalProperties: true }
+        is_active: { type: boolean, default: true }
+
+    UpdateServiceCategoryRequest:
+      type: object
+      properties:
+        name: { type: string, minLength: 2, maxLength: 100 }
+        code: { type: string, minLength: 2, maxLength: 32 }
+        description: { type: string, maxLength: 500, nullable: true }
+        custom_fields_schema: { type: object, additionalProperties: true }
+        is_active: { type: boolean }
+
+    # -------------------------------------------------------------------------
+    # Customers
+    # -------------------------------------------------------------------------
+    CustomerSummary:
+      type: object
+      required: [id, full_name, phone]
+      properties:
+        id: { type: string, format: uuid }
+        full_name: { type: string }
+        phone: { type: string, example: '+971501234567' }
+        whatsapp_consent: { type: boolean }
+
+    Customer:
+      type: object
+      required: [id, full_name, phone, whatsapp_consent, created_at]
+      properties:
+        id: { type: string, format: uuid }
+        full_name: { type: string }
+        phone: { type: string, example: '+971501234567' }
+        email: { type: string, format: email, nullable: true }
+        whatsapp_consent: { type: boolean }
+        preferred_language: { type: string, example: en }
+        notes: { type: string, nullable: true }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+
+    CustomerListResponse:
+      type: object
+      required: [items, page]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/Customer'
+        page:
+          $ref: '#/components/schemas/CursorPageMeta'
+
+    CreateCustomerRequest:
+      type: object
+      required: [full_name, phone]
+      properties:
+        full_name: { type: string, minLength: 2, maxLength: 120 }
+        phone: { type: string, description: E.164 phone number, example: '+971501234567' }
+        email: { type: string, format: email }
+        whatsapp_consent: { type: boolean, default: false }
+        preferred_language: { type: string, default: en }
+        notes: { type: string, maxLength: 1000 }
+
+    UpdateCustomerRequest:
+      type: object
+      properties:
+        full_name: { type: string, minLength: 2, maxLength: 120 }
+        phone: { type: string, description: E.164 phone number }
+        email: { type: string, format: email, nullable: true }
+        whatsapp_consent: { type: boolean }
+        preferred_language: { type: string }
+        notes: { type: string, maxLength: 1000, nullable: true }
+
+    # -------------------------------------------------------------------------
+    # Work Orders, Inspections, Quotations, Payments, Handover & Attachments
+    # -------------------------------------------------------------------------
     WorkOrderStatus:
       type: string
       enum:
@@ -438,6 +1619,15 @@ components:
         - DELIVERED
         - CLOSED
         - CANCELLED
+
+    PaymentStatus:
+      type: string
+      enum: [UNPAID, PARTIALLY_PAID, PAID, REFUNDED, WAIVED]
+
+    WhatsAppMode:
+      type: string
+      enum: [AUTO, MANUAL, DISABLED]
+
     CreateWorkOrderRequest:
       type: object
       required: [customer_id, category_id, item_name, reported_issue]
@@ -450,8 +1640,12 @@ components:
         serial_number: { type: string }
         reported_issue: { type: string }
         notes: { type: string }
-        whatsapp_mode: { type: string, enum: [AUTO, MANUAL, DISABLED], default: AUTO }
+        whatsapp_mode:
+          $ref: '#/components/schemas/WhatsAppMode'
+          default: AUTO
+        assigned_technician_id: { type: string, format: uuid, nullable: true }
         custom_fields: { type: object, additionalProperties: true }
+
     WorkOrder:
       type: object
       required: [id, reference_id, status, payment_status, version, created_at]
@@ -460,29 +1654,614 @@ components:
         reference_id: { type: string, example: AME-000001 }
         status: { $ref: '#/components/schemas/WorkOrderStatus' }
         payment_status:
-          type: string
-          enum: [UNPAID, PARTIALLY_PAID, PAID, REFUNDED, WAIVED]
+          $ref: '#/components/schemas/PaymentStatus'
         version: { type: integer }
         agreed_amount: { $ref: '#/components/schemas/Money' }
+        customer_id: { type: string, format: uuid }
+        customer_name: { type: string }
+        category_id: { type: string, format: uuid }
+        item_name: { type: string }
+        assigned_technician_id: { type: string, format: uuid, nullable: true }
         created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+
+    WorkOrderListResponse:
+      type: object
+      required: [items, page]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/WorkOrder'
+        page:
+          $ref: '#/components/schemas/CursorPageMeta'
+
+    WorkOrderDetail:
+      allOf:
+        - $ref: '#/components/schemas/WorkOrder'
+        - type: object
+          properties:
+            customer:
+              $ref: '#/components/schemas/CustomerSummary'
+            category:
+              $ref: '#/components/schemas/ServiceCategorySummary'
+            assigned_technician:
+              nullable: true
+              allOf:
+                - $ref: '#/components/schemas/StaffSummary'
+            brand: { type: string, nullable: true }
+            model: { type: string, nullable: true }
+            serial_number: { type: string, nullable: true }
+            reported_issue: { type: string }
+            notes: { type: string, nullable: true }
+            whatsapp_mode:
+              $ref: '#/components/schemas/WhatsAppMode'
+            custom_fields: { type: object, additionalProperties: true }
+            paid_amount:
+              $ref: '#/components/schemas/Money'
+            balance_due:
+              $ref: '#/components/schemas/Money'
+            inspections:
+              type: array
+              items:
+                $ref: '#/components/schemas/WorkOrderInspection'
+            quotations:
+              type: array
+              items:
+                $ref: '#/components/schemas/Quotation'
+            payments:
+              type: array
+              items:
+                $ref: '#/components/schemas/Payment'
+            handover:
+              nullable: true
+              allOf:
+                - $ref: '#/components/schemas/Handover'
+            attachments:
+              type: array
+              items:
+                $ref: '#/components/schemas/WorkOrderAttachment'
+            timeline:
+              type: array
+              items:
+                $ref: '#/components/schemas/WorkOrderStatusHistoryEntry'
+
+    WorkOrderTransitionRequest:
+      type: object
+      required: [action, expected_version]
+      properties:
+        action: { type: string, example: start_inspection }
+        expected_version: { type: integer, minimum: 1 }
+        reason: { type: string }
+        notes: { type: string }
+        assigned_technician_id: { type: string, format: uuid }
+
+    WorkOrderStatusHistoryEntry:
+      type: object
+      required: [id, to_status, actor_type, created_at]
+      properties:
+        id: { type: string, format: uuid }
+        from_status:
+          nullable: true
+          allOf:
+            - $ref: '#/components/schemas/WorkOrderStatus'
+        to_status:
+          $ref: '#/components/schemas/WorkOrderStatus'
+        actor_user_id: { type: string, format: uuid, nullable: true }
+        actor_name: { type: string, nullable: true }
+        actor_type: { type: string, enum: [STAFF, CUSTOMER_WHATSAPP, SYSTEM] }
+        reason: { type: string, nullable: true }
+        notes: { type: string, nullable: true }
+        created_at: { type: string, format: date-time }
+
+    CreateInspectionRequest:
+      type: object
+      required: [is_repairable, findings]
+      properties:
+        is_repairable: { type: boolean }
+        findings: { type: string, minLength: 3, maxLength: 2000 }
+        reason: { type: string, maxLength: 500, description: Required when is_repairable is false. }
+        estimated_amount:
+          $ref: '#/components/schemas/Money'
+        notes: { type: string, maxLength: 1000 }
+
+    WorkOrderInspection:
+      type: object
+      required: [id, work_order_id, is_repairable, findings, inspected_by, inspected_at]
+      properties:
+        id: { type: string, format: uuid }
+        work_order_id: { type: string, format: uuid }
+        is_repairable: { type: boolean }
+        findings: { type: string }
+        reason: { type: string, nullable: true }
+        estimated_amount:
+          $ref: '#/components/schemas/Money'
+        notes: { type: string, nullable: true }
+        inspected_by: { type: string, format: uuid }
+        inspected_by_name: { type: string, nullable: true }
+        inspected_at: { type: string, format: date-time }
+
+    QuotationStatus:
+      type: string
+      enum: [DRAFT, SENT, APPROVED, REJECTED, SUPERSEDED, EXPIRED]
+
+    QuotationDecision:
+      type: string
+      enum: [APPROVED, REJECTED]
+
+    QuotationDecisionSource:
+      type: string
+      enum: [MANUAL_IN_PERSON, MANUAL_PHONE, MANUAL_WHATSAPP, WHATSAPP_QUICK_REPLY]
+
+    QuotationLineItemInput:
+      type: object
+      required: [description, quantity, unit_price]
+      properties:
+        description: { type: string, minLength: 1, maxLength: 255 }
+        quantity: { type: integer, minimum: 1 }
+        unit_price:
+          $ref: '#/components/schemas/Money'
+
+    QuotationLineItem:
+      type: object
+      required: [id, description, quantity, unit_price, line_total]
+      properties:
+        id: { type: string, format: uuid }
+        description: { type: string }
+        quantity: { type: integer, minimum: 1 }
+        unit_price:
+          $ref: '#/components/schemas/Money'
+        line_total:
+          $ref: '#/components/schemas/Money'
+
+    CreateQuotationRequest:
+      type: object
+      required: [line_items]
+      properties:
+        line_items:
+          type: array
+          minItems: 1
+          items:
+            $ref: '#/components/schemas/QuotationLineItemInput'
+        tax_amount:
+          $ref: '#/components/schemas/Money'
+        discount_amount:
+          $ref: '#/components/schemas/Money'
+        expires_at: { type: string, format: date-time }
+        notes: { type: string, maxLength: 1000 }
+        send_whatsapp: { type: boolean, default: false }
+
+    Quotation:
+      type: object
+      required: [id, work_order_id, version, status, total_amount, line_items, created_at]
+      properties:
+        id: { type: string, format: uuid }
+        work_order_id: { type: string, format: uuid }
+        version: { type: integer, minimum: 1 }
+        status:
+          $ref: '#/components/schemas/QuotationStatus'
+        subtotal_amount:
+          $ref: '#/components/schemas/Money'
+        tax_amount:
+          $ref: '#/components/schemas/Money'
+        discount_amount:
+          $ref: '#/components/schemas/Money'
+        total_amount:
+          $ref: '#/components/schemas/Money'
+        line_items:
+          type: array
+          items:
+            $ref: '#/components/schemas/QuotationLineItem'
+        expires_at: { type: string, format: date-time, nullable: true }
+        approved_at: { type: string, format: date-time, nullable: true }
+        decision_source:
+          nullable: true
+          allOf:
+            - $ref: '#/components/schemas/QuotationDecisionSource'
+        notes: { type: string, nullable: true }
+        created_by: { type: string, format: uuid }
+        created_at: { type: string, format: date-time }
+
+    RecordQuotationResponseRequest:
+      type: object
+      required: [decision, source]
+      properties:
+        decision:
+          $ref: '#/components/schemas/QuotationDecision'
+        source:
+          $ref: '#/components/schemas/QuotationDecisionSource'
+        reason: { type: string, maxLength: 500 }
+        notes: { type: string, maxLength: 1000 }
+
+    QuotationResponseRecord:
+      type: object
+      required: [id, quotation_id, work_order_id, decision, source, responded_at]
+      properties:
+        id: { type: string, format: uuid }
+        quotation_id: { type: string, format: uuid }
+        work_order_id: { type: string, format: uuid }
+        decision:
+          $ref: '#/components/schemas/QuotationDecision'
+        source:
+          $ref: '#/components/schemas/QuotationDecisionSource'
+        reason: { type: string, nullable: true }
+        notes: { type: string, nullable: true }
+        actor_user_id: { type: string, format: uuid, nullable: true }
+        responded_at: { type: string, format: date-time }
+
+    PaymentMethod:
+      type: string
+      enum: [CASH, CARD, BANK_TRANSFER, PAYMENT_LINK, OTHER]
+
+    RecordPaymentRequest:
+      type: object
+      required: [amount, method]
+      properties:
+        amount:
+          $ref: '#/components/schemas/Money'
+        method:
+          $ref: '#/components/schemas/PaymentMethod'
+        reference: { type: string, maxLength: 120 }
+        notes: { type: string, maxLength: 500 }
+        paid_at: { type: string, format: date-time }
+
+    Payment:
+      type: object
+      required: [id, work_order_id, amount, method, recorded_by, recorded_at]
+      properties:
+        id: { type: string, format: uuid }
+        work_order_id: { type: string, format: uuid }
+        amount:
+          $ref: '#/components/schemas/Money'
+        method:
+          $ref: '#/components/schemas/PaymentMethod'
+        reference: { type: string, nullable: true }
+        notes: { type: string, nullable: true }
+        recorded_by: { type: string, format: uuid }
+        recorded_by_name: { type: string, nullable: true }
+        recorded_at: { type: string, format: date-time }
+
+    HandoverType:
+      type: string
+      enum: [DELIVERED_REPAIRED, RETURNED_UNREPAIRED, RETURNED_REJECTED]
+
+    RecordHandoverRequest:
+      type: object
+      required: [handover_type, collected_by_name]
+      properties:
+        handover_type:
+          $ref: '#/components/schemas/HandoverType'
+        collected_by_name: { type: string, minLength: 2, maxLength: 120 }
+        collected_by_phone: { type: string }
+        id_verification_note: { type: string, maxLength: 255 }
+        notes: { type: string, maxLength: 1000 }
+
+    Handover:
+      type: object
+      required: [id, work_order_id, handover_type, collected_by_name, handed_over_by, handed_over_at]
+      properties:
+        id: { type: string, format: uuid }
+        work_order_id: { type: string, format: uuid }
+        handover_type:
+          $ref: '#/components/schemas/HandoverType'
+        collected_by_name: { type: string }
+        collected_by_phone: { type: string, nullable: true }
+        id_verification_note: { type: string, nullable: true }
+        notes: { type: string, nullable: true }
+        handed_over_by: { type: string, format: uuid }
+        handed_over_by_name: { type: string, nullable: true }
+        handed_over_at: { type: string, format: date-time }
+
+    AttachmentCategory:
+      type: string
+      enum: [INTAKE_PHOTO, INSPECTION_PHOTO, COMPLETION_PHOTO, DOCUMENT]
+
+    PresignAttachmentRequest:
+      type: object
+      required: [filename, mime_type, size_bytes]
+      properties:
+        filename: { type: string, minLength: 1, maxLength: 255 }
+        mime_type: { type: string, example: image/jpeg }
+        size_bytes: { type: integer, format: int64, minimum: 1, maximum: 26214400 }
+        category:
+          $ref: '#/components/schemas/AttachmentCategory'
+          default: INTAKE_PHOTO
+
+    PresignAttachmentResponse:
+      type: object
+      required: [attachment_id, upload_url, method, s3_key, expires_at]
+      properties:
+        attachment_id: { type: string, format: uuid }
+        upload_url: { type: string, format: uri }
+        method: { type: string, enum: [PUT], default: PUT }
+        headers:
+          type: object
+          additionalProperties: { type: string }
+        s3_key: { type: string }
+        expires_at: { type: string, format: date-time }
+
+    WorkOrderAttachment:
+      type: object
+      required: [id, work_order_id, filename, mime_type, size_bytes, uploaded_by, created_at]
+      properties:
+        id: { type: string, format: uuid }
+        work_order_id: { type: string, format: uuid }
+        filename: { type: string }
+        mime_type: { type: string }
+        size_bytes: { type: integer, format: int64 }
+        category:
+          $ref: '#/components/schemas/AttachmentCategory'
+        download_url: { type: string, format: uri, nullable: true }
+        uploaded_by: { type: string, format: uuid }
+        created_at: { type: string, format: date-time }
+
+    # -------------------------------------------------------------------------
+    # Super Admin Platform Control Plane
+    # -------------------------------------------------------------------------
+    BillingCycle:
+      type: string
+      enum: [MONTHLY, QUARTERLY, ANNUAL, CUSTOM]
+
+    OnboardOrganizationRequest:
+      type: object
+      required: [business_name, slug, country_code, currency, timezone, owner_email, owner_full_name]
+      properties:
+        business_name: { type: string, minLength: 2, maxLength: 120 }
+        slug: { type: string, pattern: '^[a-z0-9]+(?:-[a-z0-9]+)*$', minLength: 2, maxLength: 64 }
+        country_code: { type: string, minLength: 2, maxLength: 2, example: AE }
+        currency: { type: string, minLength: 3, maxLength: 3, example: AED }
+        timezone: { type: string, example: Asia/Dubai }
+        locale: { type: string, default: en-AE }
+        reference_prefix: { type: string, minLength: 2, maxLength: 10, example: AME }
+        owner_email: { type: string, format: email }
+        owner_full_name: { type: string, minLength: 2, maxLength: 120 }
+        owner_phone: { type: string, description: E.164 phone number }
+        primary_color: { type: string, pattern: '^#[0-9A-Fa-f]{6}$', default: '#4F46E5' }
+        secondary_color: { type: string, pattern: '^#[0-9A-Fa-f]{6}$', default: '#818CF8' }
+        accent_color: { type: string, pattern: '^#[0-9A-Fa-f]{6}$', nullable: true }
+        initial_subscription:
+          $ref: '#/components/schemas/CreateSubscriptionAgreementRequest'
+
+    PlatformOrganizationResponse:
+      type: object
+      required:
+        - id
+        - slug
+        - business_name
+        - status
+        - provisioning_status
+        - country_code
+        - currency
+        - timezone
+        - created_at
+      properties:
+        id: { type: string, format: uuid }
+        slug: { type: string }
+        business_name: { type: string }
+        status:
+          $ref: '#/components/schemas/OrganizationStatus'
+        provisioning_status:
+          $ref: '#/components/schemas/ProvisioningStatus'
+        schema_version: { type: integer, nullable: true }
+        country_code: { type: string, example: AE }
+        currency: { type: string, minLength: 3, maxLength: 3, example: AED }
+        timezone: { type: string, example: Asia/Dubai }
+        locale: { type: string }
+        reference_prefix: { type: string }
+        owner_email: { type: string, format: email }
+        active_subscription_status:
+          nullable: true
+          allOf:
+            - $ref: '#/components/schemas/SubscriptionStatus'
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+
+    PlatformOrganizationListResponse:
+      type: object
+      required: [items, page]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/PlatformOrganizationResponse'
+        page:
+          $ref: '#/components/schemas/CursorPageMeta'
+
+    CreateSubscriptionAgreementRequest:
+      type: object
+      required: [plan_name, billing_cycle, price, starts_at, ends_at]
+      properties:
+        plan_name: { type: string, minLength: 2, maxLength: 120, example: Custom Launch UAE }
+        billing_cycle:
+          $ref: '#/components/schemas/BillingCycle'
+        price:
+          $ref: '#/components/schemas/Money'
+        starts_at: { type: string, format: date-time }
+        ends_at: { type: string, format: date-time }
+        grace_period_days: { type: integer, minimum: 0, maximum: 90, default: 7 }
+        custom_terms: { type: string, maxLength: 2000 }
+        entitlements:
+          type: object
+          additionalProperties: { type: boolean }
+        usage_limits:
+          type: object
+          additionalProperties: { type: integer, format: int64 }
+        notes: { type: string, maxLength: 1000 }
+
+    SubscriptionAgreement:
+      type: object
+      required:
+        - id
+        - organization_id
+        - version
+        - plan_name
+        - status
+        - billing_cycle
+        - price
+        - starts_at
+        - ends_at
+        - created_at
+      properties:
+        id: { type: string, format: uuid }
+        organization_id: { type: string, format: uuid }
+        version: { type: integer, minimum: 1 }
+        plan_name: { type: string }
+        status:
+          $ref: '#/components/schemas/SubscriptionStatus'
+        billing_cycle:
+          $ref: '#/components/schemas/BillingCycle'
+        price:
+          $ref: '#/components/schemas/Money'
+        starts_at: { type: string, format: date-time }
+        ends_at: { type: string, format: date-time }
+        grace_period_days: { type: integer, minimum: 0 }
+        custom_terms: { type: string, nullable: true }
+        entitlements:
+          type: object
+          additionalProperties: { type: boolean }
+        usage_limits:
+          type: object
+          additionalProperties: { type: integer, format: int64 }
+        notes: { type: string, nullable: true }
+        created_by: { type: string, format: uuid }
+        created_at: { type: string, format: date-time }
+
+    SubscriptionAgreementListResponse:
+      type: object
+      required: [items, page]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/SubscriptionAgreement'
+        page:
+          $ref: '#/components/schemas/CursorPageMeta'
+
+    BillingRecordType:
+      type: string
+      enum: [INVOICE, PAYMENT, CREDIT_NOTE]
+
+    BillingRecordStatus:
+      type: string
+      enum: [DRAFT, ISSUED, PAID, PARTIALLY_PAID, VOID]
+
+    CreateBillingRecordRequest:
+      type: object
+      required: [record_type, amount, status]
+      properties:
+        subscription_agreement_id: { type: string, format: uuid, nullable: true }
+        record_type:
+          $ref: '#/components/schemas/BillingRecordType'
+        amount:
+          $ref: '#/components/schemas/Money'
+        status:
+          $ref: '#/components/schemas/BillingRecordStatus'
+        invoice_number: { type: string, maxLength: 64 }
+        due_at: { type: string, format: date-time }
+        paid_at: { type: string, format: date-time }
+        payment_method:
+          $ref: '#/components/schemas/PaymentMethod'
+        payment_reference: { type: string, maxLength: 120 }
+        notes: { type: string, maxLength: 1000 }
+
+    BillingRecord:
+      type: object
+      required: [id, organization_id, record_type, amount, status, created_at]
+      properties:
+        id: { type: string, format: uuid }
+        organization_id: { type: string, format: uuid }
+        subscription_agreement_id: { type: string, format: uuid, nullable: true }
+        record_type:
+          $ref: '#/components/schemas/BillingRecordType'
+        amount:
+          $ref: '#/components/schemas/Money'
+        status:
+          $ref: '#/components/schemas/BillingRecordStatus'
+        invoice_number: { type: string, nullable: true }
+        due_at: { type: string, format: date-time, nullable: true }
+        paid_at: { type: string, format: date-time, nullable: true }
+        payment_method:
+          nullable: true
+          allOf:
+            - $ref: '#/components/schemas/PaymentMethod'
+        payment_reference: { type: string, nullable: true }
+        notes: { type: string, nullable: true }
+        recorded_by: { type: string, format: uuid }
+        created_at: { type: string, format: date-time }
+
+    BillingRecordListResponse:
+      type: object
+      required: [items, page]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/BillingRecord'
+        page:
+          $ref: '#/components/schemas/CursorPageMeta'
+
+    UpsertAppVersionRequest:
+      type: object
+      required: [platform, latest_version, minimum_supported_version, force_update, maintenance_mode]
+      properties:
+        platform:
+          $ref: '#/components/schemas/ClientPlatform'
+        latest_version: { type: string, example: "1.1.0+12" }
+        minimum_supported_version: { type: string, example: "1.0.0+1" }
+        recommended_update: { type: boolean, default: false }
+        force_update: { type: boolean, default: false }
+        maintenance_mode: { type: boolean, default: false }
+        update_message: { type: string, maxLength: 500 }
+        store_url: { type: string, format: uri }
+
+    PlatformAppVersion:
+      allOf:
+        - $ref: '#/components/schemas/AppConfigResponse'
+        - type: object
+          required: [id, updated_at]
+          properties:
+            id: { type: string, format: uuid }
+            updated_by: { type: string, format: uuid, nullable: true }
+            updated_at: { type: string, format: date-time }
+
+    PlatformAppVersionListResponse:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/PlatformAppVersion'
+
+    # -------------------------------------------------------------------------
+    # Product Tours
+    # -------------------------------------------------------------------------
+    ProductTourAppId:
+      type: string
+      enum: [shop_web, owner_admin, super_admin, mobile]
+
     ProductTourStatus:
       type: string
       enum: [NOT_STARTED, IN_PROGRESS, COMPLETED, SKIPPED]
+
     UpsertProductTourProgressRequest:
       type: object
       required: [app_id, tour_version, status]
       properties:
-        app_id: { type: string, enum: [shop_web, owner_admin, super_admin, mobile] }
+        app_id:
+          $ref: '#/components/schemas/ProductTourAppId'
         tour_version: { type: integer, minimum: 1, example: 1 }
         status: { $ref: '#/components/schemas/ProductTourStatus' }
         last_completed_step_id: { type: string, example: dashboard.overview }
+
     ProductTourProgress:
       type: object
       required: [user_id, app_id, tour_id, tour_version, status, updated_at]
       properties:
         user_id: { type: string, format: uuid }
         organization_id: { type: string, format: uuid }
-        app_id: { type: string, enum: [shop_web, owner_admin, super_admin, mobile] }
+        app_id:
+          $ref: '#/components/schemas/ProductTourAppId'
         tour_id: { type: string, example: shop.introduction }
         tour_version: { type: integer, minimum: 1 }
         status: { $ref: '#/components/schemas/ProductTourStatus' }
@@ -491,3 +2270,12 @@ components:
         completed_at: { type: string, format: date-time }
         skipped_at: { type: string, format: date-time }
         updated_at: { type: string, format: date-time }
+
+    ProductTourProgressListResponse:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/ProductTourProgress'

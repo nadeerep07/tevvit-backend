@@ -34,3 +34,14 @@
 - **Desktop (`>= 1024px`)**: Full-colour sidebar with curved active navigation selection, rounded content workspace, sticky top search & notifications bar, filterable tables.
 - **Mobile (`390px`–`767px`)**: Native-style bottom navigation bar with safe-area padding, compact work order cards, touch targets `>= 44px`, bottom sheets for quick transitions.
 - **Official Brand Motion**: See [`MOTION_DESIGN_SYSTEM.md`](MOTION_DESIGN_SYSTEM.md) for the verified 4-layer vector symbol (`viewBox 0 0 240 192`), 1650ms splash reveal, 2200ms looping loader, and global loading standards.
+
+## 5. Currency Presentation Standards (`dirham-kit` & `dirham_symbol`)
+
+- **Web (`@tevvit/ui`)**: All monetary displays must use `TevvitMoney` (or `MoneyDisplay`) backed by `dirham-kit@0.1.0` (`dirham-kit/react/server`) for `AED` and `Intl.NumberFormat` for all other ISO 4217 currencies. Monetary entry fields must use `TevvitMoneyInput` (`DirhamInput` with `onFilsChange` for `AED`; precision-aware numeric input for other currencies).
+- **Flutter (`tevvit-mobile`)**: All monetary displays must use `TevvitMoneyText` backed by `dirham_symbol: ^0.5.3` for `AED` and `intl` for all other currencies, maintaining parity on ISO 4217 minor-unit exponents, negative sign placement (`-` before symbol), compact formatting, tabular figures, and `Semantics` labels.
+- **Display Invariants**:
+  - Never display `"AED"` text alongside the official UAE Dirham SVG symbol.
+  - Always inherit surrounding typography and color (`currentColor`) with tabular numerals (`tabular-nums` / `FontFeature.tabularFigures()`).
+  - Always expose an accessible screen-reader label (`aria-label` / `Semantics`, e.g. `AED 1,250.50`).
+  - Always store and transport integer minor units (`125050` fils = `1,250.50` AED); never pass floats from backend contracts or use formatted strings in calculations.
+  - For plain-text channels (WhatsApp Cloud API templates, manual click-to-chat messages, logs, CSVs), use `formatPlainTextMoney` / `TevvitMoneyText.formatPlainText` (`AED 420.00`) — never visual SVG/widget symbols.
