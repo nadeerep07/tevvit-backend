@@ -130,6 +130,7 @@ type onboardOrganizationRequest struct {
 	OwnerEmail          string                      `json:"owner_email"`
 	OwnerFullName       string                      `json:"owner_full_name"`
 	OwnerPhone          string                      `json:"owner_phone,omitempty"`
+	OwnerPassword       string                      `json:"owner_password,omitempty"`
 	PrimaryColor        string                      `json:"primary_color,omitempty"`
 	SecondaryColor      string                      `json:"secondary_color,omitempty"`
 	AccentColor         string                      `json:"accent_color,omitempty"`
@@ -388,6 +389,7 @@ func (h Handler) OnboardPlatformOrganization(w http.ResponseWriter, r *http.Requ
 		OwnerEmail:          req.OwnerEmail,
 		OwnerFullName:       req.OwnerFullName,
 		OwnerPhone:          req.OwnerPhone,
+		OwnerPassword:       req.OwnerPassword,
 		PrimaryColor:        req.PrimaryColor,
 		SecondaryColor:      req.SecondaryColor,
 		AccentColor:         req.AccentColor,
@@ -471,10 +473,26 @@ func writeOrgError(w http.ResponseWriter, r *http.Request, err error) {
 		writeError(w, r, http.StatusNotFound, "ORGANIZATION_NOT_FOUND", "Organization was not found.")
 	case errors.Is(err, domain.ErrOrganizationSlugTaken):
 		writeError(w, r, http.StatusConflict, "ORGANIZATION_SLUG_EXISTS", "Organization slug is already in use.")
+	case errors.Is(err, domain.ErrOrganizationSuspended):
+		writeError(w, r, http.StatusForbidden, "ORGANIZATION_SUSPENDED", "Organization is suspended.")
+	case errors.Is(err, domain.ErrOrganizationArchived):
+		writeError(w, r, http.StatusForbidden, "ORGANIZATION_ARCHIVED", "Organization is archived.")
 	case errors.Is(err, domain.ErrBrandingVersionConflict):
 		writeError(w, r, http.StatusConflict, "CONFIG_VERSION_CONFLICT", "Organization branding config_version does not match latest version.")
 	case errors.Is(err, domain.ErrForbiddenFieldMutation):
 		writeError(w, r, http.StatusForbidden, "FORBIDDEN_FIELD_MUTATION", err.Error())
+	case errors.Is(err, domain.ErrStaffLimitReached):
+		writeError(w, r, http.StatusForbidden, "STAFF_LIMIT_REACHED", err.Error())
+	case errors.Is(err, domain.ErrStaffForbidden):
+		writeError(w, r, http.StatusForbidden, "FORBIDDEN", err.Error())
+	case errors.Is(err, domain.ErrStaffNotFound):
+		writeError(w, r, http.StatusNotFound, "STAFF_NOT_FOUND", "Staff member was not found.")
+	case errors.Is(err, domain.ErrLastOwnerProtected):
+		writeError(w, r, http.StatusConflict, "LAST_OWNER_PROTECTED", err.Error())
+	case errors.Is(err, domain.ErrCannotDeactivateSelf):
+		writeError(w, r, http.StatusBadRequest, "CANNOT_DEACTIVATE_SELF", err.Error())
+	case errors.Is(err, domain.ErrInvalidStaffRole), errors.Is(err, domain.ErrInvalidLifecycleAction):
+		writeError(w, r, http.StatusBadRequest, "VALIDATION_ERROR", err.Error())
 	case errors.Is(err, domain.ErrInvalidBranding), errors.Is(err, domain.ErrLowContrast), errors.Is(err, domain.ErrInvalidOrganization),
 		errors.Is(err, subdomain.ErrInvalidAgreement), errors.Is(err, subdomain.ErrInvalidCurrency), errors.Is(err, subdomain.ErrInvalidMoney):
 		writeError(w, r, http.StatusBadRequest, "VALIDATION_ERROR", err.Error())

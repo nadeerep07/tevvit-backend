@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Tevvit Service Operations Management Platform API
-  version: 1.1.0
+  version: 1.2.0
   description: >-
     Authoritative REST API contract (/api/v1) for Tevvit Shop Web, Owner Admin,
     Tevvit Super Admin, and Flutter Android/iOS applications.
@@ -157,6 +157,29 @@ paths:
       responses:
         '204':
           description: Logged out
+        '401':
+          $ref: '#/components/responses/Error'
+
+  /api/v1/auth/change-password:
+    post:
+      tags: [Auth]
+      operationId: changePassword
+      summary: Change the authenticated user's password and revoke other active sessions
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ChangePasswordRequest'
+      responses:
+        '200':
+          description: Password updated
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ChangePasswordResponse'
+        '400':
+          $ref: '#/components/responses/Error'
         '401':
           $ref: '#/components/responses/Error'
 
@@ -316,6 +339,92 @@ paths:
         '403':
           $ref: '#/components/responses/Error'
         '409':
+          $ref: '#/components/responses/Error'
+
+  /api/v1/organization/staff/{user_id}:
+    patch:
+      tags: [Organizations]
+      operationId: updateOrganizationStaff
+      summary: Update a staff member's full name and/or role inside the active organization
+      parameters:
+        - name: user_id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpdateStaffRequest'
+      responses:
+        '200':
+          description: Updated staff member
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StaffMember'
+        '400':
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+        '409':
+          $ref: '#/components/responses/Error'
+
+  /api/v1/organization/staff/{user_id}/deactivate:
+    post:
+      tags: [Organizations]
+      operationId: deactivateOrganizationStaff
+      summary: Deactivate a staff member's membership and revoke their org-scoped sessions
+      parameters:
+        - name: user_id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '200':
+          description: Staff member deactivated
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StaffMember'
+        '400':
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+        '409':
+          $ref: '#/components/responses/Error'
+
+  /api/v1/organization/staff/{user_id}/reactivate:
+    post:
+      tags: [Organizations]
+      operationId: reactivateOrganizationStaff
+      summary: Reactivate a deactivated staff member after verifying max_staff_users quota
+      parameters:
+        - name: user_id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '200':
+          description: Staff member reactivated
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StaffMember'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
           $ref: '#/components/responses/Error'
 
   /api/v1/organization/service-categories:
@@ -870,6 +979,248 @@ paths:
         '403':
           $ref: '#/components/responses/Error'
         '409':
+          $ref: '#/components/responses/Error'
+
+  /api/v1/work-orders/{id}/tracking-link:
+    post:
+      tags: [WorkOrders]
+      operationId: createOrRotateTrackingLink
+      summary: Create or rotate a public customer tracking link for a work order
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '200':
+          description: Tracking link created or rotated
+        '401':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+    delete:
+      tags: [WorkOrders]
+      operationId: revokeTrackingLink
+      summary: Revoke the active public customer tracking link for a work order
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '204':
+          description: Tracking link revoked
+        '401':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+
+  /api/v1/public/track/{token}:
+    get:
+      tags: [WorkOrders]
+      operationId: getPublicTracking
+      summary: Unauthenticated public customer tracking portal snapshot (rate-limited)
+      security: []
+      parameters:
+        - name: token
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: Public tracking snapshot
+        '404':
+          $ref: '#/components/responses/Error'
+        '429':
+          $ref: '#/components/responses/Error'
+
+  /api/v1/public/track/{token}/quotations/{quotationId}/decision:
+    post:
+      tags: [WorkOrders]
+      operationId: submitPublicQuotationDecision
+      summary: Submit customer quotation approval or rejection via public tracking portal (POST-only)
+      security: []
+      parameters:
+        - name: token
+          in: path
+          required: true
+          schema: { type: string }
+        - name: quotationId
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '200':
+          description: Decision recorded
+        '400':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+        '409':
+          $ref: '#/components/responses/Error'
+        '429':
+          $ref: '#/components/responses/Error'
+
+  /api/v1/platform/organizations/{id}:
+    get:
+      tags: [Platform]
+      operationId: getPlatformOrganizationDetail
+      summary: Get full Super Admin organization detail workspace (profile, owner, staff, subscription, provisioning, audit logs)
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '200':
+          description: Organization detail workspace
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PlatformOrganizationDetailResponse'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+    patch:
+      tags: [Platform]
+      operationId: updatePlatformOrganization
+      summary: Update organization metadata, locale, currency, and branding (Super Admin only, audit logged)
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpdatePlatformOrganizationRequest'
+      responses:
+        '200':
+          description: Organization updated
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PlatformOrganizationResponse'
+        '400':
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+
+  /api/v1/platform/organizations/{id}/suspend:
+    post:
+      tags: [Platform]
+      operationId: suspendPlatformOrganization
+      summary: Suspend an organization, revoke its active org-scoped sessions, and write an audit log
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SuspendOrganizationRequest'
+      responses:
+        '200':
+          description: Organization suspended
+        '400':
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+
+  /api/v1/platform/organizations/{id}/reactivate:
+    post:
+      tags: [Platform]
+      operationId: reactivatePlatformOrganization
+      summary: Reactivate a suspended organization and write an audit log
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '200':
+          description: Organization reactivated
+        '400':
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+
+  /api/v1/platform/organizations/{id}/retry-provisioning:
+    post:
+      tags: [Platform]
+      operationId: retryPlatformOrganizationProvisioning
+      summary: Safely and idempotently retry tenant schema provisioning from FAILED or PENDING state
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '200':
+          description: Provisioning retried or already READY
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PlatformOrganizationResponse'
+        '400':
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+
+  /api/v1/platform/organizations/{id}/reset-owner-password:
+    post:
+      tags: [Platform]
+      operationId: resetPlatformOrganizationOwnerPassword
+      summary: Reset the organization owner's password, set must_change_password=true, revoke owner sessions, and audit log
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ResetOwnerPasswordRequest'
+      responses:
+        '200':
+          description: Owner password reset (temporary_password returned once)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ResetOwnerPasswordResponse'
+        '400':
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
           $ref: '#/components/responses/Error'
 
   /api/v1/platform/organizations/{id}/subscriptions:
@@ -2279,3 +2630,77 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/ProductTourProgress'
+
+    ChangePasswordRequest:
+      type: object
+      required: [current_password, new_password]
+      properties:
+        current_password: { type: string }
+        new_password: { type: string, minLength: 10 }
+
+    ChangePasswordResponse:
+      type: object
+      required: [status, must_change_password]
+      properties:
+        status: { type: string, example: password_changed }
+        must_change_password: { type: boolean, example: false }
+
+    UpdateStaffRequest:
+      type: object
+      properties:
+        full_name: { type: string, minLength: 2 }
+        role_key: { type: string, enum: [OWNER, MANAGER, RECEPTIONIST, TECHNICIAN, owner, manager, receptionist, technician] }
+
+    UpdatePlatformOrganizationRequest:
+      type: object
+      properties:
+        business_name: { type: string }
+        trade_name: { type: string }
+        contact_phone: { type: string }
+        contact_email: { type: string, format: email }
+        country_code: { type: string }
+        currency: { type: string }
+        locale: { type: string }
+        timezone: { type: string }
+        reference_prefix: { type: string }
+        primary_color: { type: string }
+        secondary_color: { type: string }
+        accent_color: { type: string }
+        logo_url: { type: string }
+        whatsapp_enabled: { type: boolean }
+
+    SuspendOrganizationRequest:
+      type: object
+      required: [reason]
+      properties:
+        reason: { type: string, minLength: 1 }
+
+    ResetOwnerPasswordRequest:
+      type: object
+      properties:
+        temporary_password: { type: string, minLength: 10 }
+
+    ResetOwnerPasswordResponse:
+      type: object
+      required: [owner_user_id, owner_email, temporary_password, must_change_password]
+      properties:
+        owner_user_id: { type: string, format: uuid }
+        owner_email: { type: string, format: email }
+        temporary_password: { type: string }
+        must_change_password: { type: boolean }
+
+    PlatformOrganizationDetailResponse:
+      type: object
+      required: [organization, staff, provisioning, recent_audit_logs]
+      properties:
+        organization: { type: object }
+        owner: { type: object, nullable: true }
+        staff:
+          type: array
+          items: { $ref: '#/components/schemas/StaffMember' }
+        limits: { type: object, nullable: true }
+        active_subscription: { type: object, nullable: true }
+        provisioning: { type: object }
+        recent_audit_logs:
+          type: array
+          items: { type: object }

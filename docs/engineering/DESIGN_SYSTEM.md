@@ -1,6 +1,6 @@
 # Tevvit Design System Specification
 
-> **Source Assets**: Official Tevvit logo files (`assets/brand/`) and Google Stitch HTML exports (`references/stitch-designs/`) are awaiting founder upload. Tokens below reflect confirmed brand & Stitch specifications from the Master Brief.
+> **Source Assets**: Google Stitch HTML exports and `tevvit_design_system.md` are stored in `references/stitch-designs/stitch_tevvit_service_operations_platform/`. Official production brand assets (`assets/brand/`) await final founder sign-off (provisional geometry used in Phase B/C). See [MOBILE_DESIGN_FIDELITY_MATRIX.md](MOBILE_DESIGN_FIDELITY_MATRIX.md) and [MOBILE_WEB_DESIGN_GUIDELINES.md](MOBILE_WEB_DESIGN_GUIDELINES.md).
 
 ## 1. Official Brand Palette
 
@@ -21,13 +21,13 @@
 | :--- | :--- | :--- |
 | Display / Headings | `Wix Madefor Display` | Page titles, KPI figures, section headers |
 | Body / UI Labels | `Instrument Sans` | Forms, tables, navigation, descriptions |
-| Monospace / IDs | `Red Hat Mono` | Work order reference IDs (`AME-000001`), phone numbers, monetary tabular columns |
+| Monospace / IDs | `Red Hat Mono` | Work order reference IDs (`AME-000001`), serial numbers, phone numbers |
 
 ## 3. Dynamic Tenant Branding & Accessibility
 
 - Post-auth, `--brand-primary`, `--brand-secondary`, and `--brand-accent` override primary interactive surfaces.
 - Backend validates hex format (`^#[0-9A-Fa-f]{6}$`) and computes WCAG AA (`>= 4.5:1`) foreground contrast (`#FFFFFF` vs `#101828`).
-- Semantic status colours (`success #16A34A`, `warning #D97706`, `danger #DC2626`, `info #2563EB`) are **never overridden** by tenant branding.
+- Semantic status colours (`success #006C4A`, `warning #904D00`, `danger #BF0715`, `info #006398`) are **never overridden** by tenant branding.
 
 ## 4. Layout Patterns & Brand Motion
 
@@ -37,11 +37,11 @@
 
 ## 5. Currency Presentation Standards (`dirham-kit` & `dirham_symbol`)
 
-- **Web (`@tevvit/ui`)**: All monetary displays must use `TevvitMoney` (or `MoneyDisplay`) backed by `dirham-kit@0.1.0` (`dirham-kit/react/server`) for `AED` and `Intl.NumberFormat` for all other ISO 4217 currencies. Monetary entry fields must use `TevvitMoneyInput` (`DirhamInput` with `onFilsChange` for `AED`; precision-aware numeric input for other currencies).
+- **Web (`@tevvit/ui`)**: All monetary displays must use `TevvitMoney` (or `MoneyDisplay`) backed by `dirham-kit@0.1.2` (`dirham-kit/react/server`) for `AED` and `Intl.NumberFormat` for all other ISO 4217 currencies. Monetary entry fields must use `TevvitMoneyInput` (`DirhamInput` with `onFilsChange` for `AED`; precision-aware numeric input for other currencies).
 - **Flutter (`tevvit-mobile`)**: All monetary displays must use `TevvitMoneyText` backed by `dirham_symbol: ^0.5.3` for `AED` and `intl` for all other currencies, maintaining parity on ISO 4217 minor-unit exponents, negative sign placement (`-` before symbol), compact formatting, tabular figures, and `Semantics` labels.
 - **Display Invariants**:
   - Never display `"AED"` text alongside the official UAE Dirham SVG symbol.
-  - Always inherit surrounding typography and color (`currentColor`) with tabular numerals (`tabular-nums` / `FontFeature.tabularFigures()`).
+  - Always inherit surrounding UI typography (`Instrument Sans` / `Wix Madefor Display` — avoid forcing heavy monospace in cards/tables unless explicitly requested for ledgers) and `currentColor` with tabular numerals (`tabular-nums` / `FontFeature.tabularFigures()`).
   - Always expose an accessible screen-reader label (`aria-label` / `Semantics`, e.g. `AED 1,250.50`).
   - Always store and transport integer minor units (`125050` fils = `1,250.50` AED); never pass floats from backend contracts or use formatted strings in calculations.
   - For plain-text channels (WhatsApp Cloud API templates, manual click-to-chat messages, logs, CSVs), use `formatPlainTextMoney` / `TevvitMoneyText.formatPlainText` (`AED 420.00`) — never visual SVG/widget symbols.

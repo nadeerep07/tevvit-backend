@@ -200,8 +200,14 @@ type Organization struct {
 	Slug               string
 	SchemaName         string
 	BusinessName       string
+	TradeName          string
 	BusinessCategory   string
+	ContactPhone       string
+	ContactEmail       string
 	Status             OrganizationStatus
+	SuspendedAt        *time.Time
+	SuspendedReason    string
+	ArchivedAt         *time.Time
 	ProvisioningStatus ProvisioningStatus
 	SchemaVersion      int
 	CountryCode        string
@@ -217,6 +223,38 @@ type Organization struct {
 	Branding           Branding
 	CreatedAt          time.Time
 	UpdatedAt          time.Time
+}
+
+// StaffMember represents a platform user's membership within a tenant organization.
+type StaffMember struct {
+	UserID             string
+	Email              string
+	FullName           string
+	Phone              string
+	RoleKey            string
+	Status             string
+	IsActive           bool
+	MustChangePassword bool
+	CreatedAt          time.Time
+	UpdatedAt          time.Time
+}
+
+// PlatformAuditLog represents an immutable platform control-plane audit log entry.
+type PlatformAuditLog struct {
+	ID                   string
+	ActorUserID          string
+	ActorEmail           string
+	ActorAudience        string
+	Action               string
+	TargetOrganizationID string
+	TargetResourceType   string
+	TargetResourceID     string
+	Reason               string
+	BeforeJSON           map[string]any
+	AfterJSON            map[string]any
+	RequestID            string
+	Result               string
+	CreatedAt            time.Time
 }
 
 // Validate enforces invariants on an Organization record.
@@ -286,10 +324,19 @@ func ValidateSchemaName(schema string) error {
 var (
 	ErrOrganizationNotFound    = errors.New("organization not found")
 	ErrOrganizationSlugTaken   = errors.New("organization slug already exists")
+	ErrOrganizationSuspended   = errors.New("organization is suspended")
+	ErrOrganizationArchived    = errors.New("organization is archived")
 	ErrInvalidOrganization     = errors.New("invalid organization")
 	ErrInvalidBranding         = errors.New("invalid organization branding")
 	ErrLowContrast             = errors.New("branding color fails WCAG contrast check")
 	ErrBrandingVersionConflict = errors.New("organization branding config_version conflict")
 	ErrForbiddenFieldMutation  = errors.New("modification of platform-controlled commercial or entitlement fields is forbidden")
 	ErrProvisioningFailed      = errors.New("tenant schema provisioning failed")
+	ErrStaffNotFound           = errors.New("staff member not found")
+	ErrStaffLimitReached       = errors.New("organization has reached its maximum active staff limit")
+	ErrInvalidStaffRole        = errors.New("invalid staff role")
+	ErrLastOwnerProtected      = errors.New("cannot demote or deactivate the last active organization owner")
+	ErrCannotDeactivateSelf    = errors.New("cannot deactivate your own staff membership")
+	ErrInvalidLifecycleAction  = errors.New("invalid organization lifecycle action")
+	ErrStaffForbidden          = errors.New("insufficient permissions for this staff operation")
 )

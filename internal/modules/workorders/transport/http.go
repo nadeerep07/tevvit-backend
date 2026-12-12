@@ -138,7 +138,7 @@ type workOrderDetailDTO struct {
 	Quotations         []quotationDTO             `json:"quotations"`
 	Payments           []paymentSummaryDTO        `json:"payments"`
 	Handover           *handoverDTO               `json:"handover"`
-	Attachments        []any                      `json:"attachments"`
+	Attachments        []attachmentDTO            `json:"attachments"`
 	Timeline           []statusHistoryEntryDTO    `json:"timeline"`
 }
 
@@ -395,6 +395,10 @@ func (h Handler) GetWorkOrder(w http.ResponseWriter, r *http.Request) {
 		d := toHandoverDTO(*detail.Handover)
 		hoDTO = &d
 	}
+	attachments := make([]attachmentDTO, 0, len(detail.Attachments))
+	for _, att := range detail.Attachments {
+		attachments = append(attachments, toAttachmentDTO(att))
+	}
 
 	wo := detail.WorkOrder
 	resp := workOrderDetailDTO{
@@ -415,7 +419,7 @@ func (h Handler) GetWorkOrder(w http.ResponseWriter, r *http.Request) {
 		Quotations:         quotations,
 		Payments:           payments,
 		Handover:           hoDTO,
-		Attachments:        []any{},
+		Attachments:        attachments,
 		Timeline:           timeline,
 	}
 
@@ -564,6 +568,12 @@ func writeWorkOrderError(w http.ResponseWriter, r *http.Request, err error) {
 		writeError(w, r, http.StatusNotFound, "QUOTATION_NOT_FOUND", "Quotation was not found.")
 	case errors.Is(err, domain.ErrServiceCategoryNotFound):
 		writeError(w, r, http.StatusNotFound, "SERVICE_CATEGORY_NOT_FOUND", "Service category was not found.")
+	case errors.Is(err, domain.ErrMediaAssetNotFound):
+		writeError(w, r, http.StatusNotFound, "ATTACHMENT_NOT_FOUND", "Attachment was not found.")
+	case errors.Is(err, domain.ErrMediaAssetForbidden):
+		writeError(w, r, http.StatusForbidden, "FORBIDDEN", err.Error())
+	case errors.Is(err, domain.ErrMediaStorageUnavailable):
+		writeError(w, r, http.StatusServiceUnavailable, "MEDIA_STORAGE_UNAVAILABLE", "Media storage provider is temporarily unavailable.")
 	case errors.Is(err, domain.ErrVersionConflict):
 		writeError(w, r, http.StatusConflict, "VERSION_CONFLICT", "Work order has been modified by another request; refresh and retry.")
 	case errors.Is(err, domain.ErrQuotationNotDecidable):
@@ -579,7 +589,8 @@ func writeWorkOrderError(w http.ResponseWriter, r *http.Request, err error) {
 		errors.Is(err, domain.ErrInvalidServiceCategory),
 		errors.Is(err, domain.ErrInvalidInspection),
 		errors.Is(err, domain.ErrInvalidQuotation),
-		errors.Is(err, domain.ErrInvalidHandover):
+		errors.Is(err, domain.ErrInvalidHandover),
+		errors.Is(err, domain.ErrInvalidMediaAsset):
 		writeError(w, r, http.StatusBadRequest, "VALIDATION_ERROR", err.Error())
 	case errors.Is(err, domain.ErrSubscriptionReadOnly):
 		writeError(w, r, http.StatusForbidden, "SUBSCRIPTION_READ_ONLY", "Organization subscription does not permit write operations.")

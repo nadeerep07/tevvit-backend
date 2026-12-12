@@ -14,7 +14,9 @@ import (
 	"github.com/tevvit/tevvit-backend/internal/modules/auth/security"
 	custapp "github.com/tevvit/tevvit-backend/internal/modules/customers/application"
 	custdomain "github.com/tevvit/tevvit-backend/internal/modules/customers/domain"
+	notifapp "github.com/tevvit/tevvit-backend/internal/modules/notifications/application"
 	orgapp "github.com/tevvit/tevvit-backend/internal/modules/organizations/application"
+	orgdomain "github.com/tevvit/tevvit-backend/internal/modules/organizations/domain"
 	payapp "github.com/tevvit/tevvit-backend/internal/modules/payments/application"
 	paydomain "github.com/tevvit/tevvit-backend/internal/modules/payments/domain"
 	subapp "github.com/tevvit/tevvit-backend/internal/modules/subscriptions/application"
@@ -24,33 +26,50 @@ import (
 	woapp "github.com/tevvit/tevvit-backend/internal/modules/workorders/application"
 	wodomain "github.com/tevvit/tevvit-backend/internal/modules/workorders/domain"
 	"github.com/tevvit/tevvit-backend/internal/platform/httpserver"
+	"github.com/tevvit/tevvit-backend/internal/platform/integrations/email"
+	"github.com/tevvit/tevvit-backend/internal/platform/integrations/media"
 	"github.com/tevvit/tevvit-backend/internal/platform/tenant"
 )
 
 // RuntimeConfig configures the production PostgreSQL-backed API runtime.
 type RuntimeConfig struct {
-	JWTSecret           string
-	AccessTokenTTL      time.Duration
-	RefreshTokenTTL     time.Duration
-	CookieSecure        bool
-	CORSAllowedOrigins  []string
-	PlatformAdminEmails []string
-	TrackingBaseURL     string
-	ApprovalNonceSecret string
-	ProvisionerConfig   tenant.ProvisionerConfig
-	Argon2Params        *security.Argon2Params
+	JWTSecret             string
+	AccessTokenTTL        time.Duration
+	RefreshTokenTTL       time.Duration
+	AuthResetTokenTTL     time.Duration
+	AppPublicWebURL       string
+	EmailProvider         string
+	SMTPHost              string
+	SMTPPort              string
+	SMTPFrom              string
+	SMTPUsername          string
+	SMTPPassword          string
+	StorageProvider       string
+	CloudinaryConfig      media.CloudinaryConfig
+	CookieSecure          bool
+	CORSAllowedOrigins    []string
+	TrustedProxies        []string
+	PlatformAdminEmails   []string
+	AllowEnvAdminFallback bool
+	TrackingBaseURL       string
+	ApprovalNonceSecret   string
+	ProvisionerConfig     tenant.ProvisionerConfig
+	Argon2Params          *security.Argon2Params
 }
 
 // Runtime bundles the fully wired PostgreSQL-backed HTTP router and core runtime collaborators.
 type Runtime struct {
-	Router    http.Handler
-	Users     *UserRepo
-	Orgs      *OrganizationRepo
-	Subs      *SubscriptionRepo
-	Outbox    *OutboxRepo
-	Readiness *ReadinessChecker
-	Resolver  *SchemaResolver
-	Starter   *tenant.SQLTxStarter
+	Router        http.Handler
+	Users         *UserRepo
+	Orgs          *OrganizationRepo
+	Subs          *SubscriptionRepo
+	Outbox        *OutboxRepo
+	Notifications *notifapp.Service
+	EmailSender   email.EmailSender
+	MediaStorage  media.MediaStorage
+	Readiness     *ReadinessChecker
+	Resolver      *SchemaResolver
+	Starter       *tenant.SQLTxStarter
 }
 
 // BuildAPIRuntime wires all 14 PostgreSQL repository adapters (platform + tenant schemas + outbox)
@@ -96,7 +115,11 @@ func BuildAPIRuntime(db *sql.DB, cfg RuntimeConfig, logger *slog.Logger) (*Runti
 		return nil, err
 	}
 
-	userRepo, err := NewUserRepo(db, WithPlatformAdminEmails(cfg.PlatformAdminEmails...))
+	userRepo, err := NewUserRepo(
+		db,
+		WithPlatformAdminEmails(cfg.PlatformAdminEmails...),
+		WithAllowEnvAdminFallback(cfg.AllowEnvAdminFallback),
+	)
 	if err != nil {
 		return nil, err
 	}
@@ -122,6 +145,14 @@ func BuildAPIRuntime(db *sql.DB, cfg RuntimeConfig, logger *slog.Logger) (*Runti
 	if err != nil {
 		return nil, err
 	}
+	auditRepo, err := NewAuditLogRepo(db)
+	if err != nil {
+		return nil, err
+	}
+	resetTokenRepo, err := NewPasswordResetTokenRepo(db)
+	if err != nil {
+		return nil, err
+	}
 	tourRepo, err := NewProductTourRepo(db, starter, resolver)
 	if err != nil {
 		return nil, err
@@ -134,12 +165,26 @@ func BuildAPIRuntime(db *sql.DB, cfg RuntimeConfig, logger *slog.Logger) (*Runti
 	inspectionRepo := NewInspectionRepo(starter, resolver.ResolveSchema)
 	quotationRepo := NewQuotationRepo(starter, resolver.ResolveSchema)
 	handoverRepo := NewHandoverRepo(starter, resolver.ResolveSchema)
+	mediaAssetRepo := NewMediaAssetRepo(starter, resolver.ResolveSchema)
 	paymentRepo := NewPaymentRepo(starter, resolver.ResolveSchema)
 	trackingRepo := NewTrackingRepo(starter, resolver.ResolveSchema)
 	outboxRepo := NewOutboxRepo(starter, resolver.ResolveSchema)
 
+	emailSender := email.NewSenderFromConfig(cfg.EmailProvider, email.SMTPConfig{
+		Host:     cfg.SMTPHost,
+		Port:     cfg.SMTPPort,
+		From:     cfg.SMTPFrom,
+		Username: cfg.SMTPUsername,
+		Password: cfg.SMTPPassword,
+	})
+	mediaStorage := httpserver.BuildMediaStorage(cfg.StorageProvider, cfg.CloudinaryConfig)
+
 	// Application services wired exclusively to PostgreSQL repositories
-	authSvc := authapp.NewService(userRepo, sessionRepo, hasher, jwtSigner, refreshTTL)
+	authSvc := authapp.NewService(userRepo, sessionRepo, hasher, jwtSigner, refreshTTL).
+		WithPasswordResetTokens(resetTokenRepo).
+		WithEmailSender(httpserver.NewAuthEmailAdapter(emailSender)).
+		WithAuthAuditLogger(rtAuthAuditAdapter{audit: auditRepo}).
+		WithResetConfig(cfg.AppPublicWebURL, cfg.AuthResetTokenTTL)
 	subSvc := subapp.NewService(subRepo)
 	orgSvc := orgapp.NewService(
 		orgRepo,
@@ -147,7 +192,12 @@ func BuildAPIRuntime(db *sql.DB, cfg RuntimeConfig, logger *slog.Logger) (*Runti
 		orgapp.WithSubscriptionService(subSvc),
 		orgapp.WithMembershipDirectory(userRepo.AsMembershipDirectory()),
 		orgapp.WithOwnerProvisioner(userRepo),
+		orgapp.WithSessionRevoker(rtSessionRevokerAdapter{auth: authSvc}),
+		orgapp.WithStaffDirectory(userRepo),
+		orgapp.WithAuditLogRepository(auditRepo),
+		orgapp.WithPasswordHasher(hasher),
 	)
+	authSvc.WithOrganizationStatusChecker(orgSvc)
 	custSvc := custapp.NewService(
 		customerRepo,
 		custapp.WithEntitlementsChecker(rtCustomerEntitlementsAdapter{sub: subSvc}),
@@ -158,6 +208,8 @@ func BuildAPIRuntime(db *sql.DB, cfg RuntimeConfig, logger *slog.Logger) (*Runti
 		woapp.WithInspectionRepository(inspectionRepo),
 		woapp.WithQuotationRepository(quotationRepo),
 		woapp.WithHandoverRepository(handoverRepo),
+		woapp.WithMediaAssetRepository(mediaAssetRepo),
+		woapp.WithMediaStorage(httpserver.NewMediaStorageAdapter(mediaStorage)),
 		woapp.WithEntitlementsChecker(rtWorkOrderEntitlementsAdapter{sub: subSvc}),
 		woapp.WithOrganizationConfigReader(rtOrgConfigAdapter{org: orgSvc}),
 		woapp.WithCustomerReader(rtCustomerSummaryAdapter{customers: custSvc}),
@@ -168,6 +220,7 @@ func BuildAPIRuntime(db *sql.DB, cfg RuntimeConfig, logger *slog.Logger) (*Runti
 		payapp.WithWorkOrderPort(rtWorkOrderPaymentPortAdapter{wo: woSvc}),
 	)
 	woSvc.SetPaymentReader(rtPaymentSummaryReaderAdapter{payments: paySvc})
+	notifSvc := notifapp.NewService(outboxRepo)
 
 	woTrackAdapter := rtTrackingWorkOrderAdapter{wo: woSvc}
 	var trackOpts []trackapp.Option
@@ -183,37 +236,68 @@ func BuildAPIRuntime(db *sql.DB, cfg RuntimeConfig, logger *slog.Logger) (*Runti
 	)
 
 	router := httpserver.NewRouterWithDeps(httpserver.Dependencies{
-		Logger:             logger,
-		Checker:            readiness,
-		AuthService:        authSvc,
-		TokenVerifier:      jwtSigner,
-		CookieSecure:       cfg.CookieSecure,
-		RefreshTTL:         refreshTTL,
-		ProductTourRepo:    tourRepo,
-		OrgService:         orgSvc,
-		SubService:         subSvc,
-		CustomerService:    custSvc,
-		WorkOrderService:   woSvc,
-		PaymentService:     paySvc,
-		TrackingService:    trackSvc,
-		CORSAllowedOrigins: cfg.CORSAllowedOrigins,
+		Logger:              logger,
+		Checker:             readiness,
+		AuthService:         authSvc,
+		TokenVerifier:       jwtSigner,
+		CookieSecure:        cfg.CookieSecure,
+		RefreshTTL:          refreshTTL,
+		ProductTourRepo:     tourRepo,
+		OrgService:          orgSvc,
+		SubService:          subSvc,
+		CustomerService:     custSvc,
+		WorkOrderService:    woSvc,
+		PaymentService:      paySvc,
+		TrackingService:     trackSvc,
+		NotificationService: notifSvc,
+		MediaStorage:        mediaStorage,
+		CORSAllowedOrigins:  cfg.CORSAllowedOrigins,
+		TrustedProxies:      cfg.TrustedProxies,
 	})
 
 	return &Runtime{
-		Router:    router,
-		Users:     userRepo,
-		Orgs:      orgRepo,
-		Subs:      subRepo,
-		Outbox:    outboxRepo,
-		Readiness: readiness,
-		Resolver:  resolver,
-		Starter:   starter,
+		Router:        router,
+		Users:         userRepo,
+		Orgs:          orgRepo,
+		Subs:          subRepo,
+		Outbox:        outboxRepo,
+		Notifications: notifSvc,
+		EmailSender:   emailSender,
+		MediaStorage:  mediaStorage,
+		Readiness:     readiness,
+		Resolver:      resolver,
+		Starter:       starter,
 	}, nil
 }
 
 // ---------------------------------------------------------------------------
 // Cross-module service adapters (zero in-memory dependencies)
 // ---------------------------------------------------------------------------
+
+type rtSessionRevokerAdapter struct {
+	auth *authapp.Service
+}
+
+func (a rtSessionRevokerAdapter) RevokeOrganizationSessions(ctx context.Context, organizationID string) error {
+	if a.auth == nil {
+		return nil
+	}
+	return a.auth.RevokeOrganizationSessions(ctx, organizationID)
+}
+
+func (a rtSessionRevokerAdapter) RevokeUserOrganizationSessions(ctx context.Context, userID, organizationID string) error {
+	if a.auth == nil {
+		return nil
+	}
+	return a.auth.RevokeUserOrganizationSessions(ctx, userID, organizationID)
+}
+
+func (a rtSessionRevokerAdapter) RevokeAllUserSessions(ctx context.Context, userID string) error {
+	if a.auth == nil {
+		return nil
+	}
+	return a.auth.LogoutAll(ctx, userID)
+}
 
 type rtCustomerEntitlementsAdapter struct {
 	sub *subapp.Service
@@ -491,4 +575,31 @@ func (a rtTrackingOrgBrandingAdapter) GetPublicBranding(ctx context.Context, org
 		AccentColor:    org.Branding.AccentColor,
 		LogoURL:        org.Branding.LogoURL,
 	}, nil
+}
+
+type rtAuthAuditAdapter struct {
+	audit *AuditLogRepo
+}
+
+func (a rtAuthAuditAdapter) RecordAuthAudit(ctx context.Context, entry authapp.AuthAuditEntry) error {
+	if a.audit == nil {
+		return nil
+	}
+	id, err := security.NewUUIDv4()
+	if err != nil {
+		return err
+	}
+	return a.audit.Record(ctx, orgdomain.PlatformAuditLog{
+		ID:                 id,
+		ActorUserID:        entry.ActorUserID,
+		ActorEmail:         entry.ActorEmail,
+		ActorAudience:      entry.ActorAudience,
+		Action:             entry.Action,
+		TargetResourceType: entry.ResourceType,
+		TargetResourceID:   entry.ResourceID,
+		AfterJSON:          entry.AfterJSON,
+		RequestID:          entry.RequestID,
+		Result:             "SUCCESS",
+		CreatedAt:          time.Now().UTC(),
+	})
 }

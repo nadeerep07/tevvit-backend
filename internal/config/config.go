@@ -7,6 +7,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/tevvit/tevvit-backend/internal/platform/netiputil"
 )
 
 const localDefaultJWTSecret = "tevvit-local-dev-jwt-secret-change-in-production-32b"
@@ -14,22 +16,36 @@ const localDefaultJWTSecret = "tevvit-local-dev-jwt-secret-change-in-production-
 // Config holds validated startup configuration for the Tevvit backend.
 // Configuration is loaded once at process startup (fail-fast).
 type Config struct {
-	AppEnv             string
-	LogLevel           string
-	APIHost            string
-	APIPort            string
-	ReadTimeout        time.Duration
-	WriteTimeout       time.Duration
-	IdleTimeout        time.Duration
-	DatabaseURL        string
-	WhatsAppProvider   string
-	EmailProvider      string
-	StorageProvider    string
-	JWTSecret          string
-	AccessTokenTTL     time.Duration
-	RefreshTokenTTL    time.Duration
-	CookieSecure       bool
-	CORSAllowedOrigins []string
+	AppEnv                       string
+	LogLevel                     string
+	APIHost                      string
+	APIPort                      string
+	ReadTimeout                  time.Duration
+	WriteTimeout                 time.Duration
+	IdleTimeout                  time.Duration
+	DatabaseURL                  string
+	WhatsAppProvider             string
+	EmailProvider                string
+	StorageProvider              string
+	JWTSecret                    string
+	AccessTokenTTL               time.Duration
+	RefreshTokenTTL              time.Duration
+	AuthResetTokenTTL            time.Duration
+	AppPublicWebURL              string
+	SMTPHost                     string
+	SMTPPort                     string
+	SMTPFrom                     string
+	SMTPUsername                 string
+	SMTPPassword                 string
+	CloudinaryCloudName          string
+	CloudinaryAPIKey             string
+	CloudinaryAPISecret          string
+	CloudinaryUploadBaseURL      string
+	CloudinaryDeliveryBaseURL    string
+	CloudinarySignatureAlgorithm string
+	CookieSecure                 bool
+	CORSAllowedOrigins           []string
+	TrustedProxies               []string
 }
 
 // Load reads environment variables with safe local defaults and validates critical invariants.
@@ -49,23 +65,51 @@ func Load() (Config, error) {
 		}
 	}
 
+	publicWebURL := strings.TrimRight(strings.TrimSpace(os.Getenv("APP_PUBLIC_WEB_URL")), "/")
+	if publicWebURL == "" && appEnv == "local" {
+		publicWebURL = "http://localhost:3000"
+	}
+
+	smtpPort := getEnv("SMTP_PORT", "")
+	if smtpPort == "" {
+		if appEnv == "local" {
+			smtpPort = "1025"
+		} else {
+			smtpPort = "587"
+		}
+	}
+
 	cfg := Config{
-		AppEnv:             appEnv,
-		LogLevel:           getEnv("LOG_LEVEL", "info"),
-		APIHost:            getEnv("API_HOST", "0.0.0.0"),
-		APIPort:            getEnv("API_PORT", "8080"),
-		ReadTimeout:        parseDuration("API_READ_TIMEOUT", 15*time.Second),
-		WriteTimeout:       parseDuration("API_WRITE_TIMEOUT", 30*time.Second),
-		IdleTimeout:        parseDuration("API_IDLE_TIMEOUT", 60*time.Second),
-		DatabaseURL:        os.Getenv("DATABASE_URL"),
-		WhatsAppProvider:   getEnv("WHATSAPP_PROVIDER", "mock"),
-		EmailProvider:      getEnv("EMAIL_PROVIDER", "mock"),
-		StorageProvider:    getEnv("STORAGE_PROVIDER", "mock"),
-		JWTSecret:          jwtSecret,
-		AccessTokenTTL:     parseDuration("ACCESS_TOKEN_TTL", 15*time.Minute),
-		RefreshTokenTTL:    parseDuration("REFRESH_TOKEN_TTL", 7*24*time.Hour),
-		CookieSecure:       parseBool("COOKIE_SECURE", appEnv != "local"),
-		CORSAllowedOrigins: corsOrigins,
+		AppEnv:                       appEnv,
+		LogLevel:                     getEnv("LOG_LEVEL", "info"),
+		APIHost:                      getEnv("API_HOST", "0.0.0.0"),
+		APIPort:                      getEnv("API_PORT", "8080"),
+		ReadTimeout:                  parseDuration("API_READ_TIMEOUT", 15*time.Second),
+		WriteTimeout:                 parseDuration("API_WRITE_TIMEOUT", 30*time.Second),
+		IdleTimeout:                  parseDuration("API_IDLE_TIMEOUT", 60*time.Second),
+		DatabaseURL:                  os.Getenv("DATABASE_URL"),
+		WhatsAppProvider:             strings.ToLower(getEnv("WHATSAPP_PROVIDER", "mock")),
+		EmailProvider:                strings.ToLower(getEnv("EMAIL_PROVIDER", "mock")),
+		StorageProvider:              strings.ToLower(getEnv("STORAGE_PROVIDER", "mock")),
+		JWTSecret:                    jwtSecret,
+		AccessTokenTTL:               parseDuration("ACCESS_TOKEN_TTL", 15*time.Minute),
+		RefreshTokenTTL:              parseDuration("REFRESH_TOKEN_TTL", 7*24*time.Hour),
+		AuthResetTokenTTL:            parseDuration("AUTH_RESET_TOKEN_TTL", 15*time.Minute),
+		AppPublicWebURL:              publicWebURL,
+		SMTPHost:                     strings.TrimSpace(os.Getenv("SMTP_HOST")),
+		SMTPPort:                     smtpPort,
+		SMTPFrom:                     strings.TrimSpace(os.Getenv("SMTP_FROM")),
+		SMTPUsername:                 strings.TrimSpace(os.Getenv("SMTP_USERNAME")),
+		SMTPPassword:                 os.Getenv("SMTP_PASSWORD"),
+		CloudinaryCloudName:          strings.TrimSpace(os.Getenv("CLOUDINARY_CLOUD_NAME")),
+		CloudinaryAPIKey:             strings.TrimSpace(os.Getenv("CLOUDINARY_API_KEY")),
+		CloudinaryAPISecret:          strings.TrimSpace(os.Getenv("CLOUDINARY_API_SECRET")),
+		CloudinaryUploadBaseURL:      strings.TrimRight(strings.TrimSpace(os.Getenv("CLOUDINARY_UPLOAD_BASE_URL")), "/"),
+		CloudinaryDeliveryBaseURL:    strings.TrimRight(strings.TrimSpace(os.Getenv("CLOUDINARY_DELIVERY_BASE_URL")), "/"),
+		CloudinarySignatureAlgorithm: strings.ToLower(getEnv("CLOUDINARY_SIGNATURE_ALGORITHM", "sha1")),
+		CookieSecure:                 parseBool("COOKIE_SECURE", appEnv != "local"),
+		CORSAllowedOrigins:           corsOrigins,
+		TrustedProxies:               parsePlainCSV("TRUSTED_PROXIES"),
 	}
 
 	if err := cfg.Validate(); err != nil {
@@ -92,6 +136,37 @@ func (c Config) Validate() error {
 	if c.RefreshTokenTTL <= 0 {
 		return errors.New("REFRESH_TOKEN_TTL must be positive")
 	}
+	if c.AuthResetTokenTTL < 0 {
+		return errors.New("AUTH_RESET_TOKEN_TTL must be positive")
+	}
+
+	emailProv := strings.ToLower(strings.TrimSpace(c.EmailProvider))
+	if emailProv == "" {
+		emailProv = "none"
+	}
+	switch emailProv {
+	case "none", "mock", "smtp", "ses":
+	default:
+		return fmt.Errorf("invalid EMAIL_PROVIDER %q: must be none, mock, smtp, or ses", c.EmailProvider)
+	}
+	if emailProv == "smtp" {
+		if strings.TrimSpace(c.SMTPHost) == "" {
+			return errors.New("SMTP_HOST is required when EMAIL_PROVIDER=smtp")
+		}
+		if strings.TrimSpace(c.SMTPFrom) == "" {
+			return errors.New("SMTP_FROM is required when EMAIL_PROVIDER=smtp")
+		}
+	}
+
+	storageProv := strings.ToLower(strings.TrimSpace(c.StorageProvider))
+	if storageProv == "" {
+		storageProv = "mock"
+	}
+	switch storageProv {
+	case "mock", "cloudinary", "s3":
+	default:
+		return fmt.Errorf("invalid STORAGE_PROVIDER %q: must be mock, cloudinary, or s3", c.StorageProvider)
+	}
 
 	if c.AppEnv == "staging" || c.AppEnv == "production" {
 		if len(strings.TrimSpace(c.JWTSecret)) < 32 {
@@ -105,9 +180,13 @@ func (c Config) Validate() error {
 		if strings.TrimSpace(c.DatabaseURL) == "" {
 			return errors.New("DATABASE_URL is required in production")
 		}
-		if c.WhatsAppProvider == "mock" || c.EmailProvider == "mock" || c.StorageProvider == "mock" {
+		if c.WhatsAppProvider == "mock" || emailProv == "mock" || storageProv == "mock" {
 			return errors.New("mock providers are forbidden in production")
 		}
+	}
+
+	if _, err := netiputil.ParseTrustedProxies(c.TrustedProxies); err != nil {
+		return fmt.Errorf("invalid TRUSTED_PROXIES: %w", err)
 	}
 
 	return nil
@@ -158,6 +237,21 @@ func parseCSV(key string) []string {
 	out := make([]string, 0, len(parts))
 	for _, p := range parts {
 		if trimmed := strings.TrimRight(strings.TrimSpace(p), "/"); trimmed != "" {
+			out = append(out, trimmed)
+		}
+	}
+	return out
+}
+
+func parsePlainCSV(key string) []string {
+	raw := strings.TrimSpace(os.Getenv(key))
+	if raw == "" {
+		return nil
+	}
+	parts := strings.Split(raw, ",")
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if trimmed := strings.TrimSpace(p); trimmed != "" {
 			out = append(out, trimmed)
 		}
 	}

@@ -195,20 +195,23 @@ const (
 	MembershipInvited     MembershipStatus = "INVITED"
 	MembershipActive      MembershipStatus = "ACTIVE"
 	MembershipDeactivated MembershipStatus = "DEACTIVATED"
+	MembershipInactive    MembershipStatus = "INACTIVE"
 )
 
 // User represents a platform.users record.
 type User struct {
-	ID              string
-	Email           string
-	PasswordHash    string
-	FullName        string
-	PhoneE164       string
-	IsActive        bool
-	IsPlatformAdmin bool
-	MFAEnabled      bool
-	CreatedAt       time.Time
-	UpdatedAt       time.Time
+	ID                 string
+	Email              string
+	PasswordHash       string
+	FullName           string
+	PhoneE164          string
+	IsActive           bool
+	IsPlatformAdmin    bool
+	MFAEnabled         bool
+	MustChangePassword bool
+	PasswordChangedAt  *time.Time
+	CreatedAt          time.Time
+	UpdatedAt          time.Time
 }
 
 // Membership represents a platform.organization_memberships record.
@@ -241,6 +244,24 @@ func (s Session) IsActive(now time.Time) bool {
 	return s.RotatedAt == nil && s.RevokedAt == nil && now.Before(s.ExpiresAt)
 }
 
+// PasswordResetToken represents a single-use, server-side hashed password recovery token.
+type PasswordResetToken struct {
+	ID           string
+	UserID       string
+	Audience     Audience
+	TokenHash    string
+	ExpiresAt    time.Time
+	ConsumedAt   *time.Time
+	SupersededAt *time.Time
+	RequestedIP  string
+	CreatedAt    time.Time
+}
+
+// IsUsable reports whether the reset token is unconsumed, unsuperseded, and unexpired at now.
+func (t PasswordResetToken) IsUsable(now time.Time) bool {
+	return t.ConsumedAt == nil && t.SupersededAt == nil && now.Before(t.ExpiresAt)
+}
+
 // Identity is the authenticated principal attached to request context after JWT verification.
 type Identity struct {
 	UserID               string
@@ -261,12 +282,40 @@ func (id Identity) HasPermission(perm Permission) bool {
 
 // Domain sentinel errors for authentication and authorization.
 var (
-	ErrInvalidCredentials = errors.New("invalid email or password")
-	ErrAccountInactive    = errors.New("account is inactive")
-	ErrInvalidToken       = errors.New("invalid authentication token")
-	ErrTokenExpired       = errors.New("authentication token expired")
-	ErrRefreshTokenReused = errors.New("refresh token reuse detected; token family revoked")
-	ErrForbidden          = errors.New("forbidden")
-	ErrAudienceMismatch   = errors.New("token audience mismatch")
-	ErrCSRFInvalid        = errors.New("invalid or missing CSRF token")
+	ErrInvalidCredentials       = errors.New("invalid email or password")
+	ErrAccountInactive          = errors.New("account is inactive")
+	ErrInvalidToken             = errors.New("invalid authentication token")
+	ErrTokenExpired             = errors.New("authentication token expired")
+	ErrRefreshTokenReused       = errors.New("refresh token reuse detected; token family revoked")
+	ErrForbidden                = errors.New("forbidden")
+	ErrAudienceMismatch         = errors.New("token audience mismatch")
+	ErrCSRFInvalid              = errors.New("invalid or missing CSRF token")
+	ErrOrganizationSuspended    = errors.New("organization is suspended")
+	ErrOrganizationArchived     = errors.New("organization is archived")
+	ErrWeakPassword             = errors.New("password must be at least 10 characters and include uppercase, lowercase, and numeric characters")
+	ErrPasswordChangeRequired   = errors.New("you must change your temporary password before continuing")
+	ErrRecoveryEmailUnavailable = errors.New("email password recovery is unavailable")
+	ErrInvalidResetToken        = errors.New("password reset token is invalid, expired, or already used")
 )
+
+// ValidatePasswordStrength enforces strong password policy (min 10 chars, upper, lower, digit).
+func ValidatePasswordStrength(password string) error {
+	if len(password) < 10 {
+		return ErrWeakPassword
+	}
+	var hasUpper, hasLower, hasDigit bool
+	for _, r := range password {
+		switch {
+		case r >= 'A' && r <= 'Z':
+			hasUpper = true
+		case r >= 'a' && r <= 'z':
+			hasLower = true
+		case r >= '0' && r <= '9':
+			hasDigit = true
+		}
+	}
+	if !hasUpper || !hasLower || !hasDigit {
+		return ErrWeakPassword
+	}
+	return nil
+}

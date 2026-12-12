@@ -1,4 +1,4 @@
-.PHONY: help up down dev-up dev-down dev-status bootstrap-admin api worker test test-integration lint migrate-up build
+.PHONY: help up down dev-up dev-down dev-status bootstrap-admin cleanup-qa-orgs api worker test test-integration lint migrate-up build
 
 help:
 	@echo "Tevvit Backend (tevvit-backend) — Common Commands"
@@ -14,6 +14,7 @@ help:
 	@echo "  make lint             Run gofmt check and go vet"
 	@echo "  make test             Run Go unit tests with race detector"
 	@echo "  make test-integration Run live PostgreSQL 17 integration suite (local Docker)"
+	@echo "  make cleanup-qa-orgs  Remove only disposable QA orgs (phaseb-%/b2-qa-%) from local dev DB"
 	@echo "  make build            Compile api, worker, migrate, bootstrap-admin, and whatsapp-poc binaries"
 
 dev-up:
@@ -51,6 +52,9 @@ test:
 
 test-integration:
 	./scripts/test-postgres-integration.sh
+
+cleanup-qa-orgs:
+	./scripts/cleanup-qa-orgs.sh
 
 build:
 	go build -o bin/api ./cmd/api

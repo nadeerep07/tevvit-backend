@@ -42,6 +42,7 @@ var (
 	_ woapp.HandoverRepository        = (*HandoverRepo)(nil)
 	_ payapp.PaymentRepository        = (*PaymentRepo)(nil)
 	_ trackapp.TrackingRepository     = (*TrackingRepo)(nil)
+	_ woapp.MediaAssetRepository      = (*MediaAssetRepo)(nil)
 )
 
 // schemaLookupFunc resolves an organization's immutable tenant schema name (tenant_<hex>).
@@ -1981,4 +1982,237 @@ func (r *TrackingRepo) ListManualShares(_ context.Context, organizationID, workO
 	out := make([]trackdomain.ManualShareLog, len(list))
 	copy(out, list)
 	return out, nil
+}
+
+// ============================================================================
+// MediaAssetRepo (tenant schema: media_assets)
+// ============================================================================
+
+// MediaAssetRepo implements workorders/application.MediaAssetRepository inside tenant-scoped transactions.
+// Temporary signed URLs are NEVER persisted in PostgreSQL.
+type MediaAssetRepo struct {
+	starter      tenant.TxStarter
+	schemaLookup schemaLookupFunc
+}
+
+// NewMediaAssetRepo constructs a PostgreSQL-backed tenant-scoped MediaAssetRepo.
+func NewMediaAssetRepo(starter tenant.TxStarter, schemaLookup func(ctx context.Context, organizationID string) (string, error)) *MediaAssetRepo {
+	return &MediaAssetRepo{
+		starter:      starter,
+		schemaLookup: schemaLookup,
+	}
+}
+
+func (r *MediaAssetRepo) Create(ctx context.Context, organizationID string, asset wodomain.MediaAsset) error {
+	return withTenantTx(ctx, r.starter, r.schemaLookup, organizationID, func(ctx context.Context, tx tenant.Tx) error {
+		return tx.Exec(ctx, `
+			INSERT INTO media_assets (
+				id, work_order_id, entity_type, provider, provider_asset_id,
+				public_id, resource_type, mime_type, bytes_size, is_public,
+				uploaded_by, created_at
+			) VALUES (
+				$1, $2, $3, $4, $5,
+				$6, $7, $8, $9, $10,
+				$11, $12
+			)
+		`,
+			asset.ID,
+			asset.WorkOrderID,
+			mapMediaPurposeToEntityType(asset.Purpose),
+			normalizeDBMediaProvider(asset.Provider),
+			asset.ProviderAssetID,
+			asset.PublicID,
+			normalizeDBResourceType(asset.ResourceType),
+			asset.MIMEType,
+			asset.BytesSize,
+			asset.IsPublic,
+			uuidOrZero(asset.UploadedBy),
+			asset.CreatedAt.UTC(),
+		)
+	})
+}
+
+func (r *MediaAssetRepo) GetByID(ctx context.Context, organizationID, workOrderID, assetID string) (*wodomain.MediaAsset, error) {
+	if !uuidRegex.MatchString(strings.TrimSpace(assetID)) || !uuidRegex.MatchString(strings.TrimSpace(workOrderID)) {
+		return nil, nil
+	}
+	var out *wodomain.MediaAsset
+	err := withTenantTx(ctx, r.starter, r.schemaLookup, organizationID, func(ctx context.Context, tx tenant.Tx) error {
+		a, scanErr := scanMediaAssetRow(tx.QueryRow(ctx, `
+			SELECT id::text, work_order_id::text, entity_type, provider, provider_asset_id,
+				public_id, resource_type, mime_type, bytes_size, is_public,
+				uploaded_by::text, created_at, deleted_at
+			FROM media_assets
+			WHERE id = $1 AND work_order_id = $2 AND deleted_at IS NULL
+			LIMIT 1
+		`, assetID, workOrderID), organizationID)
+		if isNoRows(scanErr) {
+			return nil
+		}
+		if scanErr != nil {
+			return fmt.Errorf("get media asset: %w", scanErr)
+		}
+		out = &a
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (r *MediaAssetRepo) ListByWorkOrder(ctx context.Context, organizationID, workOrderID string) ([]wodomain.MediaAsset, error) {
+	if !uuidRegex.MatchString(strings.TrimSpace(workOrderID)) {
+		return []wodomain.MediaAsset{}, nil
+	}
+	var out []wodomain.MediaAsset
+	err := withTenantTx(ctx, r.starter, r.schemaLookup, organizationID, func(ctx context.Context, tx tenant.Tx) error {
+		rows, err := tx.Query(ctx, `
+			SELECT id::text, work_order_id::text, entity_type, provider, provider_asset_id,
+				public_id, resource_type, mime_type, bytes_size, is_public,
+				uploaded_by::text, created_at, deleted_at
+			FROM media_assets
+			WHERE work_order_id = $1 AND deleted_at IS NULL
+			ORDER BY created_at ASC, id ASC
+		`, workOrderID)
+		if err != nil {
+			return fmt.Errorf("list media assets: %w", err)
+		}
+		defer func() {
+			_ = rows.Close()
+		}()
+
+		items := make([]wodomain.MediaAsset, 0)
+		for rows.Next() {
+			a, err := scanMediaAssetRow(rows, organizationID)
+			if err != nil {
+				return fmt.Errorf("scan media asset: %w", err)
+			}
+			items = append(items, a)
+		}
+		if err := rows.Err(); err != nil {
+			return fmt.Errorf("iterate media assets: %w", err)
+		}
+		out = items
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	if out == nil {
+		out = []wodomain.MediaAsset{}
+	}
+	return out, nil
+}
+
+func (r *MediaAssetRepo) SoftDelete(ctx context.Context, organizationID, workOrderID, assetID string, deletedAt time.Time) error {
+	if !uuidRegex.MatchString(strings.TrimSpace(assetID)) || !uuidRegex.MatchString(strings.TrimSpace(workOrderID)) {
+		return wodomain.ErrMediaAssetNotFound
+	}
+	return withTenantTx(ctx, r.starter, r.schemaLookup, organizationID, func(ctx context.Context, tx tenant.Tx) error {
+		var deletedID string
+		err := tx.QueryRow(ctx, `
+			UPDATE media_assets
+			SET deleted_at = $3
+			WHERE id = $1 AND work_order_id = $2 AND deleted_at IS NULL
+			RETURNING id::text
+		`, assetID, workOrderID, deletedAt.UTC()).Scan(&deletedID)
+		if isNoRows(err) {
+			return wodomain.ErrMediaAssetNotFound
+		}
+		if err != nil {
+			return fmt.Errorf("soft delete media asset: %w", err)
+		}
+		return nil
+	})
+}
+
+func scanMediaAssetRow(row tenant.Row, organizationID string) (wodomain.MediaAsset, error) {
+	var (
+		a          wodomain.MediaAsset
+		entityType string
+		deletedAt  sql.NullTime
+	)
+	if err := row.Scan(
+		&a.ID,
+		&a.WorkOrderID,
+		&entityType,
+		&a.Provider,
+		&a.ProviderAssetID,
+		&a.PublicID,
+		&a.ResourceType,
+		&a.MIMEType,
+		&a.BytesSize,
+		&a.IsPublic,
+		&a.UploadedBy,
+		&a.CreatedAt,
+		&deletedAt,
+	); err != nil {
+		return wodomain.MediaAsset{}, err
+	}
+	a.OrganizationID = organizationID
+	a.Purpose = deriveMediaPurpose(entityType, a.PublicID)
+	a.CreatedAt = a.CreatedAt.UTC()
+	if deletedAt.Valid {
+		t := deletedAt.Time.UTC()
+		a.DeletedAt = &t
+	}
+	return a, nil
+}
+
+func mapMediaPurposeToEntityType(purpose string) string {
+	switch strings.ToUpper(strings.TrimSpace(purpose)) {
+	case "WORK_ORDER_INTAKE", "WORK_ORDER_DAMAGE":
+		return "WORK_ORDER_INTAKE"
+	case "WORK_ORDER_INSPECTION", "INSPECTION":
+		return "INSPECTION"
+	case "WORK_ORDER_COMPLETION", "HANDOVER":
+		return "HANDOVER"
+	case "QUOTATION":
+		return "QUOTATION"
+	default:
+		return "GENERAL"
+	}
+}
+
+func deriveMediaPurpose(entityType, publicID string) string {
+	// public_id convention: tevvit/<org_hash>/<purpose>/<asset_id>
+	parts := strings.Split(strings.Trim(publicID, "/"), "/")
+	if len(parts) >= 3 && parts[0] == "tevvit" {
+		candidate := strings.ToUpper(strings.TrimSpace(parts[2]))
+		switch candidate {
+		case "WORK_ORDER_INTAKE", "WORK_ORDER_DAMAGE", "WORK_ORDER_INSPECTION", "WORK_ORDER_PROGRESS", "WORK_ORDER_COMPLETION":
+			return candidate
+		}
+	}
+	switch strings.ToUpper(strings.TrimSpace(entityType)) {
+	case "INSPECTION":
+		return "WORK_ORDER_INSPECTION"
+	case "HANDOVER":
+		return "WORK_ORDER_COMPLETION"
+	case "GENERAL":
+		return "WORK_ORDER_PROGRESS"
+	default:
+		return "WORK_ORDER_INTAKE"
+	}
+}
+
+func normalizeDBMediaProvider(raw string) string {
+	switch strings.ToUpper(strings.TrimSpace(raw)) {
+	case "S3":
+		return "S3"
+	default:
+		return "CLOUDINARY"
+	}
+}
+
+func normalizeDBResourceType(raw string) string {
+	switch strings.ToUpper(strings.TrimSpace(raw)) {
+	case "VIDEO":
+		return "VIDEO"
+	case "RAW":
+		return "RAW"
+	default:
+		return "IMAGE"
+	}
 }

@@ -23,6 +23,8 @@ import (
 	woapp "github.com/tevvit/tevvit-backend/internal/modules/workorders/application"
 	wodomain "github.com/tevvit/tevvit-backend/internal/modules/workorders/domain"
 	"github.com/tevvit/tevvit-backend/internal/platform/httpserver"
+	"github.com/tevvit/tevvit-backend/internal/platform/integrations/email"
+	"github.com/tevvit/tevvit-backend/internal/platform/integrations/media"
 	"github.com/tevvit/tevvit-backend/internal/platform/postgres"
 	"github.com/tevvit/tevvit-backend/internal/platform/tenant"
 )
@@ -136,6 +138,31 @@ func parseCSVEnv(key string) []string {
 	return out
 }
 
+type localSessionRevokerAdapter struct {
+	auth *authapp.Service
+}
+
+func (a localSessionRevokerAdapter) RevokeOrganizationSessions(ctx context.Context, organizationID string) error {
+	if a.auth == nil {
+		return nil
+	}
+	return a.auth.RevokeOrganizationSessions(ctx, organizationID)
+}
+
+func (a localSessionRevokerAdapter) RevokeUserOrganizationSessions(ctx context.Context, userID, organizationID string) error {
+	if a.auth == nil {
+		return nil
+	}
+	return a.auth.RevokeUserOrganizationSessions(ctx, userID, organizationID)
+}
+
+func (a localSessionRevokerAdapter) RevokeAllUserSessions(ctx context.Context, userID string) error {
+	if a.auth == nil {
+		return nil
+	}
+	return a.auth.LogoutAll(ctx, userID)
+}
+
 func buildLocalInMemoryRouter(cfg config.Config, logger *slog.Logger) (http.Handler, error) {
 	jwtSigner, err := security.NewJWTSigner(cfg.JWTSecret, cfg.AccessTokenTTL)
 	if err != nil {
@@ -145,14 +172,29 @@ func buildLocalInMemoryRouter(cfg config.Config, logger *slog.Logger) (http.Hand
 	hasher := security.NewArgon2Hasher(security.DefaultArgon2Params())
 	userRepo := authapp.NewInMemoryUserRepository()
 	sessionRepo := authapp.NewInMemorySessionRepository()
-	authSvc := authapp.NewService(userRepo, sessionRepo, hasher, jwtSigner, cfg.RefreshTokenTTL)
+	emailSender := email.NewSenderFromConfig(cfg.EmailProvider, email.SMTPConfig{
+		Host:     cfg.SMTPHost,
+		Port:     cfg.SMTPPort,
+		From:     cfg.SMTPFrom,
+		Username: cfg.SMTPUsername,
+		Password: cfg.SMTPPassword,
+	})
+	mediaStorage := httpserver.BuildMediaStorage(cfg.StorageProvider, cloudinaryConfigFromApp(cfg))
+
+	authSvc := authapp.NewService(userRepo, sessionRepo, hasher, jwtSigner, cfg.RefreshTokenTTL).
+		WithEmailSender(httpserver.NewAuthEmailAdapter(emailSender)).
+		WithResetConfig(cfg.AppPublicWebURL, cfg.AuthResetTokenTTL)
 
 	subSvc := subapp.NewService(subapp.NewInMemorySubscriptionRepository())
 	orgSvc := orgapp.NewService(
 		orgapp.NewInMemoryOrganizationRepository(),
 		orgapp.WithSubscriptionService(subSvc),
 		orgapp.WithMembershipDirectory(authMembershipAdapter{users: userRepo}),
+		orgapp.WithStaffDirectory(httpserver.NewInMemoryStaffDirectory(userRepo)),
+		orgapp.WithSessionRevoker(localSessionRevokerAdapter{auth: authSvc}),
+		orgapp.WithPasswordHasher(hasher),
 	)
+	authSvc.WithOrganizationStatusChecker(orgSvc)
 	custSvc := custapp.NewService(
 		custapp.NewInMemoryCustomerRepository(),
 		custapp.WithEntitlementsChecker(customerEntitlementsAdapter{sub: subSvc}),
@@ -163,6 +205,7 @@ func buildLocalInMemoryRouter(cfg config.Config, logger *slog.Logger) (http.Hand
 		woapp.WithEntitlementsChecker(workOrderEntitlementsAdapter{sub: subSvc}),
 		woapp.WithOrganizationConfigReader(orgConfigAdapter{org: orgSvc}),
 		woapp.WithCustomerReader(customerSummaryAdapter{customers: custSvc}),
+		woapp.WithMediaStorage(httpserver.NewMediaStorageAdapter(mediaStorage)),
 	)
 
 	return httpserver.NewRouterWithDeps(httpserver.Dependencies{
@@ -177,8 +220,33 @@ func buildLocalInMemoryRouter(cfg config.Config, logger *slog.Logger) (http.Hand
 		SubService:         subSvc,
 		CustomerService:    custSvc,
 		WorkOrderService:   woSvc,
+		MediaStorage:       mediaStorage,
 		CORSAllowedOrigins: cfg.CORSAllowedOrigins,
+		TrustedProxies:     cfg.TrustedProxies,
 	}), nil
+}
+
+func cloudinaryConfigFromApp(cfg config.Config) media.CloudinaryConfig {
+	c := media.LoadCloudinaryConfigFromEnv()
+	if cfg.CloudinaryCloudName != "" {
+		c.CloudName = cfg.CloudinaryCloudName
+	}
+	if cfg.CloudinaryAPIKey != "" {
+		c.APIKey = cfg.CloudinaryAPIKey
+	}
+	if cfg.CloudinaryAPISecret != "" {
+		c.APISecret = cfg.CloudinaryAPISecret
+	}
+	if cfg.CloudinaryUploadBaseURL != "" {
+		c.UploadBaseURL = cfg.CloudinaryUploadBaseURL
+	}
+	if cfg.CloudinaryDeliveryBaseURL != "" {
+		c.DeliveryBaseURL = cfg.CloudinaryDeliveryBaseURL
+	}
+	if cfg.CloudinarySignatureAlgorithm != "" {
+		c.SignatureAlgorithm = cfg.CloudinarySignatureAlgorithm
+	}
+	return c
 }
 
 func main() {
@@ -215,14 +283,26 @@ func main() {
 		}()
 
 		rt, err := postgres.BuildAPIRuntime(db, postgres.RuntimeConfig{
-			JWTSecret:           cfg.JWTSecret,
-			AccessTokenTTL:      cfg.AccessTokenTTL,
-			RefreshTokenTTL:     cfg.RefreshTokenTTL,
-			CookieSecure:        cfg.CookieSecure,
-			CORSAllowedOrigins:  cfg.CORSAllowedOrigins,
-			PlatformAdminEmails: parseCSVEnv("PLATFORM_ADMIN_EMAILS"),
-			TrackingBaseURL:     strings.TrimSpace(os.Getenv("TRACKING_BASE_URL")),
-			ApprovalNonceSecret: strings.TrimSpace(os.Getenv("APPROVAL_NONCE_SECRET")),
+			JWTSecret:             cfg.JWTSecret,
+			AccessTokenTTL:        cfg.AccessTokenTTL,
+			RefreshTokenTTL:       cfg.RefreshTokenTTL,
+			AuthResetTokenTTL:     cfg.AuthResetTokenTTL,
+			AppPublicWebURL:       cfg.AppPublicWebURL,
+			EmailProvider:         cfg.EmailProvider,
+			SMTPHost:              cfg.SMTPHost,
+			SMTPPort:              cfg.SMTPPort,
+			SMTPFrom:              cfg.SMTPFrom,
+			SMTPUsername:          cfg.SMTPUsername,
+			SMTPPassword:          cfg.SMTPPassword,
+			StorageProvider:       cfg.StorageProvider,
+			CloudinaryConfig:      cloudinaryConfigFromApp(cfg),
+			CookieSecure:          cfg.CookieSecure,
+			CORSAllowedOrigins:    cfg.CORSAllowedOrigins,
+			TrustedProxies:        cfg.TrustedProxies,
+			PlatformAdminEmails:   parseCSVEnv("PLATFORM_ADMIN_EMAILS"),
+			AllowEnvAdminFallback: cfg.AppEnv == "local",
+			TrackingBaseURL:       strings.TrimSpace(os.Getenv("TRACKING_BASE_URL")),
+			ApprovalNonceSecret:   strings.TrimSpace(os.Getenv("APPROVAL_NONCE_SECRET")),
 		}, logger)
 		if err != nil {
 			logger.Error("failed to build postgresql api runtime", "error", err)

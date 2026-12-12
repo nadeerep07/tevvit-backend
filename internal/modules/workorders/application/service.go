@@ -108,6 +108,7 @@ type WorkOrderDetail struct {
 	Quotations  []domain.Quotation
 	Payments    []PaymentSummary
 	Handover    *domain.Handover
+	Attachments []AttachmentView
 }
 
 // Option configures optional collaborators on workorders.Service.
@@ -185,6 +186,24 @@ func WithHandoverRepository(r HandoverRepository) Option {
 	}
 }
 
+// WithMediaAssetRepository wires a persistent MediaAssetRepository implementation.
+func WithMediaAssetRepository(r MediaAssetRepository) Option {
+	return func(s *Service) {
+		if r != nil {
+			s.mediaAssets = r
+		}
+	}
+}
+
+// WithMediaStorage wires a provider-independent MediaStoragePort.
+func WithMediaStorage(m MediaStoragePort) Option {
+	return func(s *Service) {
+		if m != nil {
+			s.mediaStorage = m
+		}
+	}
+}
+
 // Service orchestrates Service Categories and the authoritative Work Order lifecycle state machine.
 type Service struct {
 	categories   ServiceCategoryRepository
@@ -192,6 +211,8 @@ type Service struct {
 	inspections  InspectionRepository
 	quotations   QuotationRepository
 	handovers    HandoverRepository
+	mediaAssets  MediaAssetRepository
+	mediaStorage MediaStoragePort
 	entitlements EntitlementsChecker
 	orgConfig    OrganizationConfigReader
 	customers    CustomerReader
@@ -220,6 +241,7 @@ func NewService(categories ServiceCategoryRepository, workOrders WorkOrderReposi
 		inspections: NewInMemoryInspectionRepository(),
 		quotations:  NewInMemoryQuotationRepository(),
 		handovers:   NewInMemoryHandoverRepository(),
+		mediaAssets: NewInMemoryMediaAssetRepository(),
 		now:         func() time.Time { return time.Now().UTC() },
 	}
 	for _, opt := range opts {
@@ -494,6 +516,7 @@ func (s *Service) GetWorkOrderDetail(ctx context.Context, organizationID, workOr
 		Inspections: []domain.Inspection{},
 		Quotations:  []domain.Quotation{},
 		Payments:    []PaymentSummary{},
+		Attachments: []AttachmentView{},
 	}
 	if s.customers != nil {
 		if cust, err := s.customers.GetCustomerSummary(ctx, organizationID, wo.CustomerID); err == nil {
@@ -516,6 +539,9 @@ func (s *Service) GetWorkOrderDetail(ctx context.Context, organizationID, workOr
 	}
 	if ho, err := s.handovers.GetByWorkOrder(ctx, organizationID, wo.ID); err == nil {
 		detail.Handover = ho
+	}
+	if atts, err := s.listAttachmentViews(ctx, organizationID, wo.ID); err == nil && atts != nil {
+		detail.Attachments = atts
 	}
 	return detail, nil
 }

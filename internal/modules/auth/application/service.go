@@ -2,6 +2,8 @@ package application
 
 import (
 	"context"
+	"fmt"
+	"net/url"
 	"strings"
 	"time"
 
@@ -14,6 +16,7 @@ type UserRepository interface {
 	FindByEmail(ctx context.Context, email string) (*domain.User, error)
 	FindByID(ctx context.Context, userID string) (*domain.User, error)
 	ListActiveMemberships(ctx context.Context, userID string) ([]domain.Membership, error)
+	UpdatePassword(ctx context.Context, userID, passwordHash string, mustChange bool, changedAt time.Time) error
 }
 
 // SessionRepository defines consumer-side persistence for revocable rotating refresh sessions.
@@ -25,6 +28,15 @@ type SessionRepository interface {
 	RevokeByID(ctx context.Context, sessionID string, revokedAt time.Time) error
 	RevokeByTokenFamily(ctx context.Context, familyID string, revokedAt time.Time) error
 	RevokeAllByUser(ctx context.Context, userID string, revokedAt time.Time) error
+	RevokeOtherByUser(ctx context.Context, userID, keepSessionID string, revokedAt time.Time) error
+	RevokeByOrganization(ctx context.Context, organizationID string, revokedAt time.Time) error
+	RevokeByUserAndOrganization(ctx context.Context, userID, organizationID string, revokedAt time.Time) error
+}
+
+// OrganizationStatusChecker resolves the current lifecycle status of an organization
+// ("ACTIVE", "TRIAL", "SUSPENDED", "ARCHIVED", etc.) for auth enforcement.
+type OrganizationStatusChecker interface {
+	GetOrganizationStatus(ctx context.Context, organizationID string) (string, error)
 }
 
 // PasswordHasher verifies and hashes passwords using Argon2id.
@@ -39,6 +51,51 @@ type TokenIssuer interface {
 	Verify(token string) (domain.Identity, error)
 }
 
+// PasswordResetTokenRepository persists hashed single-use password reset tokens.
+type PasswordResetTokenRepository interface {
+	CreateAndSupersede(ctx context.Context, token domain.PasswordResetToken, supersededAt time.Time) error
+	ConsumeValid(ctx context.Context, tokenHash string, audience domain.Audience, now time.Time) (*domain.PasswordResetToken, error)
+}
+
+// EmailSender sends password recovery emails without exposing raw tokens to logs.
+type EmailSender interface {
+	Enabled() bool
+	SendPasswordReset(ctx context.Context, toEmail, fullName, resetURL string, expiresIn time.Duration) error
+}
+
+// AuthAuditEntry captures security-sensitive authentication events for platform.audit_logs.
+type AuthAuditEntry struct {
+	ActorUserID   string
+	ActorEmail    string
+	ActorAudience string
+	Action        string
+	ResourceType  string
+	ResourceID    string
+	AfterJSON     map[string]any
+	RequestID     string
+}
+
+// AuthAuditLogger records authentication audit events.
+type AuthAuditLogger interface {
+	RecordAuthAudit(ctx context.Context, entry AuthAuditEntry) error
+}
+
+// ForgotPasswordInput holds inputs for initiating password recovery.
+type ForgotPasswordInput struct {
+	Email       string
+	Audience    domain.Audience
+	RequestedIP string
+	RequestID   string
+}
+
+// ResetPasswordInput holds inputs for completing password recovery.
+type ResetPasswordInput struct {
+	Token       string
+	Audience    domain.Audience
+	NewPassword string
+	RequestID   string
+}
+
 // LoginInput holds validated credentials and requested audience for login.
 type LoginInput struct {
 	Email          string
@@ -49,16 +106,18 @@ type LoginInput struct {
 
 // AuthResult holds the issued token pair and authenticated identity.
 type AuthResult struct {
-	AccessToken      string
-	RefreshToken     string
-	ExpiresInSeconds int
-	Identity         domain.Identity
+	AccessToken        string
+	RefreshToken       string
+	ExpiresInSeconds   int
+	Identity           domain.Identity
+	MustChangePassword bool
 }
 
 // MembershipSummary describes an organization membership returned by GET /api/v1/me.
 type MembershipSummary struct {
 	OrganizationID string         `json:"organization_id"`
 	Role           domain.RoleKey `json:"role"`
+	RoleKey        domain.RoleKey `json:"role_key"`
 }
 
 // MeProfile represents the authenticated user profile returned by GET /api/v1/me.
@@ -69,18 +128,26 @@ type MeProfile struct {
 	Audience             domain.Audience     `json:"audience"`
 	ActiveOrganizationID *string             `json:"active_organization_id"`
 	Role                 domain.RoleKey      `json:"role"`
+	RoleKey              domain.RoleKey      `json:"role_key"`
+	MustChangePassword   bool                `json:"must_change_password"`
 	Permissions          []domain.Permission `json:"permissions"`
 	Memberships          []MembershipSummary `json:"memberships"`
 }
 
 // Service implements authentication, rotating refresh sessions, and identity resolution.
 type Service struct {
-	users      UserRepository
-	sessions   SessionRepository
-	hasher     PasswordHasher
-	tokens     TokenIssuer
-	refreshTTL time.Duration
-	now        func() time.Time
+	users         UserRepository
+	sessions      SessionRepository
+	resetTokens   PasswordResetTokenRepository
+	emailSender   EmailSender
+	auditLogger   AuthAuditLogger
+	hasher        PasswordHasher
+	tokens        TokenIssuer
+	orgStatus     OrganizationStatusChecker
+	refreshTTL    time.Duration
+	resetTokenTTL time.Duration
+	publicWebURL  string
+	now           func() time.Time
 }
 
 // NewService constructs an authentication application service.
@@ -95,12 +162,15 @@ func NewService(
 		refreshTTL = 7 * 24 * time.Hour
 	}
 	return &Service{
-		users:      users,
-		sessions:   sessions,
-		hasher:     hasher,
-		tokens:     tokens,
-		refreshTTL: refreshTTL,
-		now:        time.Now,
+		users:         users,
+		sessions:      sessions,
+		resetTokens:   NewInMemoryPasswordResetTokenRepository(),
+		hasher:        hasher,
+		tokens:        tokens,
+		refreshTTL:    refreshTTL,
+		resetTokenTTL: 15 * time.Minute,
+		publicWebURL:  "http://localhost:3000",
+		now:           time.Now,
 	}
 }
 
@@ -108,6 +178,48 @@ func NewService(
 func (s *Service) WithClock(now func() time.Time) *Service {
 	if now != nil {
 		s.now = now
+	}
+	return s
+}
+
+// WithOrganizationStatusChecker wires an organization status checker for enforcing
+// SUSPENDED/ARCHIVED rejections during login, refresh, and /me.
+func (s *Service) WithOrganizationStatusChecker(c OrganizationStatusChecker) *Service {
+	if c != nil {
+		s.orgStatus = c
+	}
+	return s
+}
+
+// WithPasswordResetTokens wires a persistent PasswordResetTokenRepository.
+func (s *Service) WithPasswordResetTokens(repo PasswordResetTokenRepository) *Service {
+	if repo != nil {
+		s.resetTokens = repo
+	}
+	return s
+}
+
+// WithEmailSender wires the email sender used for password recovery.
+func (s *Service) WithEmailSender(sender EmailSender) *Service {
+	s.emailSender = sender
+	return s
+}
+
+// WithAuthAuditLogger wires an audit logger for password recovery events.
+func (s *Service) WithAuthAuditLogger(logger AuthAuditLogger) *Service {
+	if logger != nil {
+		s.auditLogger = logger
+	}
+	return s
+}
+
+// WithResetConfig configures the public web URL and password reset token TTL.
+func (s *Service) WithResetConfig(publicWebURL string, ttl time.Duration) *Service {
+	if trimmed := strings.TrimRight(strings.TrimSpace(publicWebURL), "/"); trimmed != "" {
+		s.publicWebURL = trimmed
+	}
+	if ttl > 0 {
+		s.resetTokenTTL = ttl
 	}
 	return s
 }
@@ -192,10 +304,11 @@ func (s *Service) Login(ctx context.Context, in LoginInput) (AuthResult, error) 
 	}
 
 	return AuthResult{
-		AccessToken:      accessToken,
-		RefreshToken:     rawRefresh,
-		ExpiresInSeconds: expSec,
-		Identity:         identity,
+		AccessToken:        accessToken,
+		RefreshToken:       rawRefresh,
+		ExpiresInSeconds:   expSec,
+		Identity:           identity,
+		MustChangePassword: user.MustChangePassword,
 	}, nil
 }
 
@@ -281,14 +394,17 @@ func (s *Service) Refresh(ctx context.Context, rawRefreshToken string) (AuthResu
 	}
 
 	return AuthResult{
-		AccessToken:      accessToken,
-		RefreshToken:     newRawRefresh,
-		ExpiresInSeconds: expSec,
-		Identity:         identity,
+		AccessToken:        accessToken,
+		RefreshToken:       newRawRefresh,
+		ExpiresInSeconds:   expSec,
+		Identity:           identity,
+		MustChangePassword: user.MustChangePassword,
 	}, nil
 }
 
 // ValidateSession verifies that the server-side session referenced by a JWT is still active.
+// For platform_admin sessions, it also verifies that the user is still an active platform administrator
+// so deactivating a row in platform.platform_admins immediately rejects existing unexpired JWTs.
 func (s *Service) ValidateSession(ctx context.Context, sessionID string) error {
 	if strings.TrimSpace(sessionID) == "" {
 		return domain.ErrInvalidToken
@@ -299,6 +415,15 @@ func (s *Service) ValidateSession(ctx context.Context, sessionID string) error {
 	}
 	if session == nil || !session.IsActive(s.now().UTC()) {
 		return domain.ErrInvalidToken
+	}
+	if session.Audience == domain.AudiencePlatformAdmin {
+		user, err := s.users.FindByID(ctx, session.UserID)
+		if err != nil {
+			return err
+		}
+		if user == nil || !user.IsActive || !user.IsPlatformAdmin {
+			return domain.ErrInvalidToken
+		}
 	}
 	return nil
 }
@@ -319,6 +444,318 @@ func (s *Service) LogoutAll(ctx context.Context, userID string) error {
 	return s.sessions.RevokeAllByUser(ctx, userID, s.now().UTC())
 }
 
+// LogoutOther revokes all active sessions for userID except keepSessionID.
+func (s *Service) LogoutOther(ctx context.Context, userID, keepSessionID string) error {
+	if strings.TrimSpace(userID) == "" {
+		return nil
+	}
+	return s.sessions.RevokeOtherByUser(ctx, strings.TrimSpace(userID), strings.TrimSpace(keepSessionID), s.now().UTC())
+}
+
+// CheckPasswordChanged enforces that userID does not have must_change_password=true.
+func (s *Service) CheckPasswordChanged(ctx context.Context, userID string) error {
+	user, err := s.users.FindByID(ctx, strings.TrimSpace(userID))
+	if err != nil {
+		return err
+	}
+	if user == nil {
+		return domain.ErrInvalidToken
+	}
+	if !user.IsActive {
+		return domain.ErrAccountInactive
+	}
+	if user.MustChangePassword {
+		return domain.ErrPasswordChangeRequired
+	}
+	return nil
+}
+
+// EmailRecoveryEnabled reports whether automated email password recovery is available.
+func (s *Service) EmailRecoveryEnabled() bool {
+	return s.emailSender != nil && s.emailSender.Enabled() && s.resetTokens != nil
+}
+
+// ForgotPassword initiates password recovery by generating a hashed single-use token,
+// superseding prior unused tokens for (user, audience), and dispatching an email.
+// Never reveals whether an email exists when email recovery is enabled.
+func (s *Service) ForgotPassword(ctx context.Context, in ForgotPasswordInput) error {
+	if !s.EmailRecoveryEnabled() {
+		return domain.ErrRecoveryEmailUnavailable
+	}
+
+	aud := in.Audience
+	if aud == "" {
+		aud = domain.AudienceShop
+	}
+	if !aud.Valid() {
+		return domain.ErrAudienceMismatch
+	}
+
+	email := strings.ToLower(strings.TrimSpace(in.Email))
+	if email == "" {
+		return nil
+	}
+
+	user, err := s.users.FindByEmail(ctx, email)
+	if err != nil {
+		return err
+	}
+	if user == nil || !user.IsActive {
+		return nil
+	}
+
+	if aud == domain.AudiencePlatformAdmin {
+		if !user.IsPlatformAdmin {
+			return nil
+		}
+	} else {
+		memberships, err := s.users.ListActiveMemberships(ctx, user.ID)
+		if err != nil || len(memberships) == 0 {
+			return nil
+		}
+		hasAllowedOrg := false
+		for _, m := range memberships {
+			if err := s.checkOrganizationAllowed(ctx, m.OrganizationID); err == nil {
+				hasAllowedOrg = true
+				break
+			}
+		}
+		if !hasAllowedOrg {
+			return nil
+		}
+	}
+
+	rawToken, err := security.GenerateOpaqueToken(32)
+	if err != nil {
+		return err
+	}
+	tokID, err := security.NewUUIDv4()
+	if err != nil {
+		return err
+	}
+
+	now := s.now().UTC()
+	ttl := s.resetTokenTTL
+	if ttl <= 0 {
+		ttl = 15 * time.Minute
+	}
+
+	tok := domain.PasswordResetToken{
+		ID:          tokID,
+		UserID:      user.ID,
+		Audience:    aud,
+		TokenHash:   security.HashRefreshToken(rawToken),
+		ExpiresAt:   now.Add(ttl),
+		RequestedIP: strings.TrimSpace(in.RequestedIP),
+		CreatedAt:   now,
+	}
+	if err := s.resetTokens.CreateAndSupersede(ctx, tok, now); err != nil {
+		return err
+	}
+
+	baseURL := strings.TrimRight(strings.TrimSpace(s.publicWebURL), "/")
+	if baseURL == "" {
+		baseURL = "http://localhost:3000"
+	}
+	resetURL := fmt.Sprintf("%s/reset-password?token=%s&audience=%s",
+		baseURL,
+		url.QueryEscape(rawToken),
+		url.QueryEscape(string(aud)),
+	)
+
+	// Send safely without exposing raw token or account existence on transient delivery errors.
+	_ = s.emailSender.SendPasswordReset(ctx, user.Email, user.FullName, resetURL, ttl)
+
+	s.recordAuthAudit(ctx, AuthAuditEntry{
+		ActorUserID:   user.ID,
+		ActorEmail:    user.Email,
+		ActorAudience: string(aud),
+		Action:        "PASSWORD_RESET_REQUESTED",
+		ResourceType:  "user",
+		ResourceID:    user.ID,
+		AfterJSON: map[string]any{
+			"audience": string(aud),
+			"token_id": tokID,
+		},
+		RequestID: in.RequestID,
+	})
+	return nil
+}
+
+// ResetPassword atomically consumes a valid single-use reset token, verifies user and organization
+// status, updates the Argon2id hash, clears must_change_password, revokes all sessions, and audits.
+func (s *Service) ResetPassword(ctx context.Context, in ResetPasswordInput) error {
+	if s.resetTokens == nil {
+		return domain.ErrInvalidResetToken
+	}
+
+	aud := in.Audience
+	if aud == "" {
+		aud = domain.AudienceShop
+	}
+	if !aud.Valid() {
+		return domain.ErrAudienceMismatch
+	}
+
+	rawToken := strings.TrimSpace(in.Token)
+	if rawToken == "" {
+		return domain.ErrInvalidResetToken
+	}
+
+	if err := domain.ValidatePasswordStrength(in.NewPassword); err != nil {
+		return err
+	}
+
+	now := s.now().UTC()
+	tok, err := s.resetTokens.ConsumeValid(ctx, security.HashRefreshToken(rawToken), aud, now)
+	if err != nil {
+		return err
+	}
+	if tok == nil {
+		return domain.ErrInvalidResetToken
+	}
+
+	user, err := s.users.FindByID(ctx, tok.UserID)
+	if err != nil {
+		return err
+	}
+	if user == nil || !user.IsActive {
+		return domain.ErrAccountInactive
+	}
+
+	if aud == domain.AudiencePlatformAdmin {
+		if !user.IsPlatformAdmin {
+			return domain.ErrForbidden
+		}
+	} else {
+		memberships, err := s.users.ListActiveMemberships(ctx, user.ID)
+		if err != nil {
+			return err
+		}
+		if len(memberships) == 0 {
+			return domain.ErrForbidden
+		}
+		var lastStatusErr error
+		hasAllowedOrg := false
+		for _, m := range memberships {
+			if statusErr := s.checkOrganizationAllowed(ctx, m.OrganizationID); statusErr == nil {
+				hasAllowedOrg = true
+				break
+			} else {
+				lastStatusErr = statusErr
+			}
+		}
+		if !hasAllowedOrg {
+			if lastStatusErr != nil {
+				return lastStatusErr
+			}
+			return domain.ErrForbidden
+		}
+	}
+
+	hash, err := s.hasher.Hash(in.NewPassword)
+	if err != nil {
+		return err
+	}
+	if err := s.users.UpdatePassword(ctx, user.ID, hash, false, now); err != nil {
+		return err
+	}
+	if err := s.sessions.RevokeAllByUser(ctx, user.ID, now); err != nil {
+		return err
+	}
+
+	s.recordAuthAudit(ctx, AuthAuditEntry{
+		ActorUserID:   user.ID,
+		ActorEmail:    user.Email,
+		ActorAudience: string(aud),
+		Action:        "PASSWORD_RESET_COMPLETED",
+		ResourceType:  "user",
+		ResourceID:    user.ID,
+		AfterJSON: map[string]any{
+			"audience":             string(aud),
+			"must_change_password": false,
+			"sessions_revoked":     true,
+		},
+		RequestID: in.RequestID,
+	})
+	return nil
+}
+
+func (s *Service) recordAuthAudit(ctx context.Context, entry AuthAuditEntry) {
+	if s.auditLogger == nil {
+		return
+	}
+	_ = s.auditLogger.RecordAuthAudit(ctx, entry)
+}
+
+// RevokeOrganizationSessions revokes all active refresh sessions scoped to organizationID,
+// preserving unrelated organization sessions for multi-org users.
+func (s *Service) RevokeOrganizationSessions(ctx context.Context, organizationID string) error {
+	if strings.TrimSpace(organizationID) == "" {
+		return nil
+	}
+	return s.sessions.RevokeByOrganization(ctx, organizationID, s.now().UTC())
+}
+
+// RevokeUserOrganizationSessions revokes all active refresh sessions for userID scoped to organizationID.
+func (s *Service) RevokeUserOrganizationSessions(ctx context.Context, userID, organizationID string) error {
+	if strings.TrimSpace(userID) == "" || strings.TrimSpace(organizationID) == "" {
+		return nil
+	}
+	return s.sessions.RevokeByUserAndOrganization(ctx, userID, organizationID, s.now().UTC())
+}
+
+// ChangePassword validates currentPassword, enforces strong password policy on newPassword,
+// updates the Argon2id hash, clears must_change_password, and revokes all other sessions for the user.
+func (s *Service) ChangePassword(ctx context.Context, userID, currentSessionID, currentPassword, newPassword string) error {
+	user, err := s.users.FindByID(ctx, strings.TrimSpace(userID))
+	if err != nil {
+		return err
+	}
+	if user == nil {
+		return domain.ErrInvalidToken
+	}
+	if !user.IsActive {
+		return domain.ErrAccountInactive
+	}
+	ok, err := s.hasher.Verify(currentPassword, user.PasswordHash)
+	if err != nil || !ok {
+		return domain.ErrInvalidCredentials
+	}
+	if err := domain.ValidatePasswordStrength(newPassword); err != nil {
+		return err
+	}
+	hash, err := s.hasher.Hash(newPassword)
+	if err != nil {
+		return err
+	}
+	now := s.now().UTC()
+	if err := s.users.UpdatePassword(ctx, user.ID, hash, false, now); err != nil {
+		return err
+	}
+	if err := s.sessions.RevokeOtherByUser(ctx, user.ID, currentSessionID, now); err != nil {
+		return err
+	}
+	return nil
+}
+
+// ResetUserPassword sets a new password for userID (used by platform admin owner password reset),
+// marks must_change_password, and revokes all active sessions for that user.
+func (s *Service) ResetUserPassword(ctx context.Context, userID, rawPassword string, mustChange bool) error {
+	if err := domain.ValidatePasswordStrength(rawPassword); err != nil {
+		return err
+	}
+	hash, err := s.hasher.Hash(rawPassword)
+	if err != nil {
+		return err
+	}
+	now := s.now().UTC()
+	if err := s.users.UpdatePassword(ctx, strings.TrimSpace(userID), hash, mustChange, now); err != nil {
+		return err
+	}
+	return s.sessions.RevokeAllByUser(ctx, strings.TrimSpace(userID), now)
+}
+
 // Me returns the authenticated user's profile, active organization, role, permissions, and memberships.
 func (s *Service) Me(ctx context.Context, identity domain.Identity) (MeProfile, error) {
 	user, err := s.users.FindByID(ctx, identity.UserID)
@@ -331,10 +768,29 @@ func (s *Service) Me(ctx context.Context, identity domain.Identity) (MeProfile, 
 	if !user.IsActive {
 		return MeProfile{}, domain.ErrAccountInactive
 	}
+	if identity.Audience == domain.AudiencePlatformAdmin && !user.IsPlatformAdmin {
+		return MeProfile{}, domain.ErrForbidden
+	}
 
 	memberships, err := s.users.ListActiveMemberships(ctx, user.ID)
 	if err != nil {
 		return MeProfile{}, err
+	}
+
+	if identity.Audience == domain.AudienceShop && strings.TrimSpace(identity.ActiveOrganizationID) != "" {
+		hasActiveMembership := false
+		for _, m := range memberships {
+			if m.OrganizationID == identity.ActiveOrganizationID {
+				hasActiveMembership = true
+				break
+			}
+		}
+		if !hasActiveMembership {
+			return MeProfile{}, domain.ErrForbidden
+		}
+		if err := s.checkOrganizationAllowed(ctx, identity.ActiveOrganizationID); err != nil {
+			return MeProfile{}, err
+		}
 	}
 
 	summaries := make([]MembershipSummary, 0, len(memberships))
@@ -342,6 +798,7 @@ func (s *Service) Me(ctx context.Context, identity domain.Identity) (MeProfile, 
 		summaries = append(summaries, MembershipSummary{
 			OrganizationID: m.OrganizationID,
 			Role:           m.RoleKey,
+			RoleKey:        m.RoleKey,
 		})
 	}
 
@@ -363,9 +820,29 @@ func (s *Service) Me(ctx context.Context, identity domain.Identity) (MeProfile, 
 		Audience:             identity.Audience,
 		ActiveOrganizationID: activeOrg,
 		Role:                 identity.Role,
+		RoleKey:              identity.Role,
+		MustChangePassword:   user.MustChangePassword,
 		Permissions:          perms,
 		Memberships:          summaries,
 	}, nil
+}
+
+func (s *Service) checkOrganizationAllowed(ctx context.Context, orgID string) error {
+	if s.orgStatus == nil || strings.TrimSpace(orgID) == "" {
+		return nil
+	}
+	status, err := s.orgStatus.GetOrganizationStatus(ctx, orgID)
+	if err != nil {
+		return err
+	}
+	switch strings.ToUpper(strings.TrimSpace(status)) {
+	case "SUSPENDED":
+		return domain.ErrOrganizationSuspended
+	case "ARCHIVED":
+		return domain.ErrOrganizationArchived
+	default:
+		return nil
+	}
 }
 
 func (s *Service) resolveAudienceAndRole(
@@ -389,15 +866,26 @@ func (s *Service) resolveAudienceAndRole(
 		if len(memberships) == 0 {
 			return "", "", domain.ErrForbidden
 		}
+		var chosen domain.Membership
 		if preferredOrgID != "" {
+			found := false
 			for _, m := range memberships {
 				if m.OrganizationID == preferredOrgID {
-					return m.RoleKey, m.OrganizationID, nil
+					chosen = m
+					found = true
+					break
 				}
 			}
-			return "", "", domain.ErrForbidden
+			if !found {
+				return "", "", domain.ErrForbidden
+			}
+		} else {
+			chosen = memberships[0]
 		}
-		return memberships[0].RoleKey, memberships[0].OrganizationID, nil
+		if err := s.checkOrganizationAllowed(ctx, chosen.OrganizationID); err != nil {
+			return "", "", err
+		}
+		return chosen.RoleKey, chosen.OrganizationID, nil
 
 	default:
 		return "", "", domain.ErrAudienceMismatch

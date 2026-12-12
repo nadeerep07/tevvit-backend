@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"database/sql"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -15,6 +16,7 @@ import (
 
 	authapp "github.com/tevvit/tevvit-backend/internal/modules/auth/application"
 	authdomain "github.com/tevvit/tevvit-backend/internal/modules/auth/domain"
+	"github.com/tevvit/tevvit-backend/internal/modules/auth/security"
 	orgapp "github.com/tevvit/tevvit-backend/internal/modules/organizations/application"
 	orgdomain "github.com/tevvit/tevvit-backend/internal/modules/organizations/domain"
 	producttourapp "github.com/tevvit/tevvit-backend/internal/modules/producttour/application"
@@ -27,14 +29,17 @@ import (
 
 // Compile-time interface conformance assertions.
 var (
-	_ authapp.UserRepository        = (*UserRepo)(nil)
-	_ orgapp.OwnerProvisioner       = (*UserRepo)(nil)
-	_ orgapp.MembershipDirectory    = (*MembershipDirectory)(nil)
-	_ authapp.SessionRepository     = (*SessionRepo)(nil)
-	_ orgapp.OrganizationRepository = (*OrganizationRepo)(nil)
-	_ orgapp.TenantProvisioningPort = (*TenantProvisionerAdapter)(nil)
-	_ subapp.SubscriptionRepository = (*SubscriptionRepo)(nil)
-	_ producttourapp.Repository     = (*ProductTourRepo)(nil)
+	_ authapp.UserRepository               = (*UserRepo)(nil)
+	_ orgapp.OwnerProvisioner              = (*UserRepo)(nil)
+	_ orgapp.StaffDirectory                = (*UserRepo)(nil)
+	_ orgapp.MembershipDirectory           = (*MembershipDirectory)(nil)
+	_ authapp.SessionRepository            = (*SessionRepo)(nil)
+	_ orgapp.OrganizationRepository        = (*OrganizationRepo)(nil)
+	_ orgapp.TenantProvisioningPort        = (*TenantProvisionerAdapter)(nil)
+	_ orgapp.AuditLogRepository            = (*AuditLogRepo)(nil)
+	_ subapp.SubscriptionRepository        = (*SubscriptionRepo)(nil)
+	_ producttourapp.Repository            = (*ProductTourRepo)(nil)
+	_ authapp.PasswordResetTokenRepository = (*PasswordResetTokenRepo)(nil)
 )
 
 const (
@@ -53,8 +58,8 @@ const (
 // UserRepoOption configures optional behavior on UserRepo.
 type UserRepoOption func(*UserRepo)
 
-// WithPlatformAdminEmails registers emails recognized as platform administrators when
-// platform.platform_admins is not present in the database schema.
+// WithPlatformAdminEmails registers emails recognized as platform administrators ONLY when
+// WithAllowEnvAdminFallback(true) is enabled (APP_ENV=local) and no row exists in platform.platform_admins.
 func WithPlatformAdminEmails(emails ...string) UserRepoOption {
 	return func(r *UserRepo) {
 		for _, e := range emails {
@@ -66,12 +71,22 @@ func WithPlatformAdminEmails(emails ...string) UserRepoOption {
 	}
 }
 
+// WithAllowEnvAdminFallback controls whether PLATFORM_ADMIN_EMAILS may be used as a fallback
+// when no row exists in platform.platform_admins. Must be true ONLY in local dev (APP_ENV=local)
+// and strictly false in staging and production.
+func WithAllowEnvAdminFallback(allow bool) UserRepoOption {
+	return func(r *UserRepo) {
+		r.allowEnvAdminFallback = allow
+	}
+}
+
 // UserRepo implements auth/application.UserRepository and organizations/application.OwnerProvisioner
 // against platform.users and platform.organization_memberships.
 type UserRepo struct {
-	db                  *sql.DB
-	mu                  sync.RWMutex
-	platformAdminEmails map[string]bool
+	db                    *sql.DB
+	mu                    sync.RWMutex
+	platformAdminEmails   map[string]bool
+	allowEnvAdminFallback bool
 }
 
 // NewUserRepo constructs a PostgreSQL-backed UserRepo.
@@ -122,17 +137,22 @@ func (r *UserRepo) CreateUser(ctx context.Context, user authdomain.User) error {
 		updatedAt = now
 	}
 
-	_, err := r.db.ExecContext(ctx, `
+	var persistedID string
+	err := r.db.QueryRowContext(ctx, `
 INSERT INTO platform.users (
-	id, email, password_hash, full_name, phone_e164, is_active, mfa_enabled, created_at, updated_at
-) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+	id, email, password_hash, full_name, phone_e164, is_active, mfa_enabled,
+	must_change_password, password_changed_at, created_at, updated_at
+) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
 ON CONFLICT (email) DO UPDATE SET
 	password_hash = EXCLUDED.password_hash,
 	full_name = EXCLUDED.full_name,
 	phone_e164 = EXCLUDED.phone_e164,
 	is_active = EXCLUDED.is_active,
 	mfa_enabled = EXCLUDED.mfa_enabled,
-	updated_at = EXCLUDED.updated_at`,
+	must_change_password = EXCLUDED.must_change_password,
+	password_changed_at = COALESCE(EXCLUDED.password_changed_at, platform.users.password_changed_at),
+	updated_at = EXCLUDED.updated_at
+RETURNING id::text`,
 		id,
 		email,
 		user.PasswordHash,
@@ -140,9 +160,11 @@ ON CONFLICT (email) DO UPDATE SET
 		platformNullIfEmpty(user.PhoneE164),
 		user.IsActive,
 		user.MFAEnabled,
+		user.MustChangePassword,
+		platformNullTime(user.PasswordChangedAt),
 		createdAt.UTC(),
 		updatedAt.UTC(),
-	)
+	).Scan(&persistedID)
 	if err != nil {
 		return fmt.Errorf("create platform user: %w", err)
 	}
@@ -152,11 +174,13 @@ ON CONFLICT (email) DO UPDATE SET
 		r.platformAdminEmails[email] = true
 		r.mu.Unlock()
 
+		adminID, _ := platformNewUUIDv7(now)
 		_, adminErr := r.db.ExecContext(ctx, `
-INSERT INTO platform.platform_admins (user_id, platform_role, is_active)
-VALUES ($1, 'SUPER_ADMIN', TRUE)
-ON CONFLICT (user_id) DO UPDATE SET is_active = TRUE`,
-			id,
+INSERT INTO platform.platform_admins (id, user_id, admin_role, is_active, created_at, updated_at)
+VALUES ($1, $2, 'super_admin', TRUE, NOW(), NOW())
+ON CONFLICT (user_id) DO UPDATE SET is_active = TRUE, updated_at = NOW()`,
+			adminID,
+			persistedID,
 		)
 		if adminErr != nil && !platformIsPgCode(adminErr, platformPgCodeUndefinedTable) {
 			return fmt.Errorf("record platform admin: %w", adminErr)
@@ -219,11 +243,13 @@ func (r *UserRepo) FindByEmail(ctx context.Context, email string) (*authdomain.U
 	}
 
 	var (
-		u     authdomain.User
-		phone sql.NullString
+		u                 authdomain.User
+		phone             sql.NullString
+		passwordChangedAt sql.NullTime
 	)
 	err := r.db.QueryRowContext(ctx, `
-SELECT id, email, password_hash, full_name, phone_e164, is_active, mfa_enabled, created_at, updated_at
+SELECT id, email, password_hash, full_name, phone_e164, is_active, mfa_enabled,
+       must_change_password, password_changed_at, created_at, updated_at
 FROM platform.users
 WHERE LOWER(email) = $1`,
 		norm,
@@ -235,6 +261,8 @@ WHERE LOWER(email) = $1`,
 		&phone,
 		&u.IsActive,
 		&u.MFAEnabled,
+		&u.MustChangePassword,
+		&passwordChangedAt,
 		&u.CreatedAt,
 		&u.UpdatedAt,
 	)
@@ -246,6 +274,10 @@ WHERE LOWER(email) = $1`,
 	}
 	if phone.Valid {
 		u.PhoneE164 = phone.String
+	}
+	if passwordChangedAt.Valid {
+		t := passwordChangedAt.Time.UTC()
+		u.PasswordChangedAt = &t
 	}
 	isAdmin, err := r.isPlatformAdmin(ctx, u.ID, u.Email)
 	if err != nil {
@@ -263,11 +295,13 @@ func (r *UserRepo) FindByID(ctx context.Context, userID string) (*authdomain.Use
 	}
 
 	var (
-		u     authdomain.User
-		phone sql.NullString
+		u                 authdomain.User
+		phone             sql.NullString
+		passwordChangedAt sql.NullTime
 	)
 	err := r.db.QueryRowContext(ctx, `
-SELECT id, email, password_hash, full_name, phone_e164, is_active, mfa_enabled, created_at, updated_at
+SELECT id, email, password_hash, full_name, phone_e164, is_active, mfa_enabled,
+       must_change_password, password_changed_at, created_at, updated_at
 FROM platform.users
 WHERE id = $1`,
 		uid,
@@ -279,6 +313,8 @@ WHERE id = $1`,
 		&phone,
 		&u.IsActive,
 		&u.MFAEnabled,
+		&u.MustChangePassword,
+		&passwordChangedAt,
 		&u.CreatedAt,
 		&u.UpdatedAt,
 	)
@@ -291,12 +327,43 @@ WHERE id = $1`,
 	if phone.Valid {
 		u.PhoneE164 = phone.String
 	}
+	if passwordChangedAt.Valid {
+		t := passwordChangedAt.Time.UTC()
+		u.PasswordChangedAt = &t
+	}
 	isAdmin, err := r.isPlatformAdmin(ctx, u.ID, u.Email)
 	if err != nil {
 		return nil, err
 	}
 	u.IsPlatformAdmin = isAdmin
 	return &u, nil
+}
+
+// UpdatePassword updates a user's Argon2id password hash, must_change_password flag, and password_changed_at.
+func (r *UserRepo) UpdatePassword(ctx context.Context, userID, passwordHash string, mustChange bool, changedAt time.Time) error {
+	res, err := r.db.ExecContext(ctx, `
+UPDATE platform.users
+SET password_hash = $1,
+    must_change_password = $2,
+    password_changed_at = $3,
+    updated_at = $3
+WHERE id = $4`,
+		passwordHash,
+		mustChange,
+		changedAt.UTC(),
+		strings.TrimSpace(userID),
+	)
+	if err != nil {
+		return fmt.Errorf("update user password: %w", err)
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("check updated user password rows: %w", err)
+	}
+	if affected == 0 {
+		return authdomain.ErrInvalidToken
+	}
+	return nil
 }
 
 // ListActiveMemberships returns all ACTIVE organization memberships for the given user.
@@ -422,30 +489,317 @@ ON CONFLICT (user_id, organization_id) DO UPDATE SET
 	return userID, nil
 }
 
+// EnsureOwnerMembershipWithPassword creates or links the initial Shop Owner user and hashes
+// rawPassword with Argon2id when supplied so the owner can sign in immediately after onboarding.
+func (r *UserRepo) EnsureOwnerMembershipWithPassword(ctx context.Context, orgID, email, fullName, phone, rawPassword string) (string, error) {
+	if len(rawPassword) < 8 {
+		return "", fmt.Errorf("owner password must be at least 8 characters")
+	}
+	hash, err := security.NewArgon2Hasher(security.DefaultArgon2Params()).Hash(rawPassword)
+	if err != nil {
+		return "", fmt.Errorf("hash owner password: %w", err)
+	}
+	userID, err := r.EnsureOwnerMembership(ctx, orgID, email, fullName, phone)
+	if err != nil {
+		return "", err
+	}
+	if _, err := r.db.ExecContext(ctx, `
+UPDATE platform.users
+SET password_hash = $1, must_change_password = TRUE, updated_at = NOW()
+WHERE id = $2 AND password_hash = $3`,
+		hash, userID, uninitializedPasswordHash,
+	); err != nil {
+		return "", fmt.Errorf("set owner password hash: %w", err)
+	}
+	return userID, nil
+}
+
+// ---------------------------------------------------------------------------
+// UserRepo: organizations/application.StaffDirectory implementation
+// ---------------------------------------------------------------------------
+
+// ListOrganizationStaff lists all staff members and memberships for organizationID.
+func (r *UserRepo) ListOrganizationStaff(ctx context.Context, organizationID string) ([]orgdomain.StaffMember, error) {
+	rows, err := r.db.QueryContext(ctx, `
+SELECT u.id::text, u.email, u.full_name, u.phone_e164, m.role_key, m.status,
+       u.is_active, u.must_change_password, m.created_at, m.updated_at
+FROM platform.organization_memberships m
+JOIN platform.users u ON u.id = m.user_id
+WHERE m.organization_id = $1
+ORDER BY m.created_at ASC`,
+		strings.TrimSpace(organizationID),
+	)
+	if err != nil {
+		return nil, fmt.Errorf("list organization staff: %w", err)
+	}
+	defer rows.Close()
+
+	out := make([]orgdomain.StaffMember, 0)
+	for rows.Next() {
+		var (
+			s     orgdomain.StaffMember
+			phone sql.NullString
+		)
+		if err := rows.Scan(
+			&s.UserID,
+			&s.Email,
+			&s.FullName,
+			&phone,
+			&s.RoleKey,
+			&s.Status,
+			&s.IsActive,
+			&s.MustChangePassword,
+			&s.CreatedAt,
+			&s.UpdatedAt,
+		); err != nil {
+			return nil, fmt.Errorf("scan organization staff: %w", err)
+		}
+		if phone.Valid {
+			s.Phone = phone.String
+		}
+		out = append(out, s)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate organization staff: %w", err)
+	}
+	return out, nil
+}
+
+// GetOrganizationStaffMember retrieves a single staff member by (organizationID, userID), or nil if not found.
+func (r *UserRepo) GetOrganizationStaffMember(ctx context.Context, organizationID, userID string) (*orgdomain.StaffMember, error) {
+	var (
+		s     orgdomain.StaffMember
+		phone sql.NullString
+	)
+	err := r.db.QueryRowContext(ctx, `
+SELECT u.id::text, u.email, u.full_name, u.phone_e164, m.role_key, m.status,
+       u.is_active, u.must_change_password, m.created_at, m.updated_at
+FROM platform.organization_memberships m
+JOIN platform.users u ON u.id = m.user_id
+WHERE m.organization_id = $1 AND m.user_id = $2`,
+		strings.TrimSpace(organizationID),
+		strings.TrimSpace(userID),
+	).Scan(
+		&s.UserID,
+		&s.Email,
+		&s.FullName,
+		&phone,
+		&s.RoleKey,
+		&s.Status,
+		&s.IsActive,
+		&s.MustChangePassword,
+		&s.CreatedAt,
+		&s.UpdatedAt,
+	)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("get organization staff member: %w", err)
+	}
+	if phone.Valid {
+		s.Phone = phone.String
+	}
+	return &s, nil
+}
+
+// CreateOrLinkStaffMember creates a new platform.users row (or links an existing one by email)
+// and upserts an ACTIVE membership in platform.organization_memberships.
+func (r *UserRepo) CreateOrLinkStaffMember(ctx context.Context, in orgapp.CreateStaffRecordInput) (orgdomain.StaffMember, error) {
+	orgID := strings.TrimSpace(in.OrganizationID)
+	email := strings.ToLower(strings.TrimSpace(in.Email))
+	fullName := strings.TrimSpace(in.FullName)
+	phone := strings.TrimSpace(in.Phone)
+	roleKey := strings.ToUpper(strings.TrimSpace(in.RoleKey))
+
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return orgdomain.StaffMember{}, fmt.Errorf("begin create staff tx: %w", err)
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_ = tx.Rollback()
+		}
+	}()
+
+	var userID string
+	err = tx.QueryRowContext(ctx, `SELECT id::text FROM platform.users WHERE LOWER(email) = $1`, email).Scan(&userID)
+	if err != nil {
+		if !errors.Is(err, sql.ErrNoRows) {
+			return orgdomain.StaffMember{}, fmt.Errorf("lookup staff user by email: %w", err)
+		}
+		userID, err = platformNewUUIDv7(time.Now().UTC())
+		if err != nil {
+			return orgdomain.StaffMember{}, err
+		}
+		pwHash := in.PasswordHash
+		if pwHash == "" {
+			pwHash = uninitializedPasswordHash
+		}
+		if _, err := tx.ExecContext(ctx, `
+INSERT INTO platform.users (
+	id, email, password_hash, full_name, phone_e164, is_active, mfa_enabled,
+	must_change_password, created_at, updated_at
+) VALUES ($1, $2, $3, $4, $5, TRUE, FALSE, $6, NOW(), NOW())`,
+			userID,
+			email,
+			pwHash,
+			fullName,
+			platformNullIfEmpty(phone),
+			in.MustChangePassword,
+		); err != nil {
+			return orgdomain.StaffMember{}, fmt.Errorf("insert staff user: %w", err)
+		}
+	}
+
+	memID, err := platformNewUUIDv7(time.Now().UTC())
+	if err != nil {
+		return orgdomain.StaffMember{}, err
+	}
+	if _, err := tx.ExecContext(ctx, `
+INSERT INTO platform.organization_memberships (
+	id, user_id, organization_id, role_key, status, created_at, updated_at
+) VALUES ($1, $2, $3, $4, 'ACTIVE', NOW(), NOW())
+ON CONFLICT (user_id, organization_id) DO UPDATE SET
+	role_key = EXCLUDED.role_key,
+	status = 'ACTIVE',
+	updated_at = NOW()`,
+		memID,
+		userID,
+		orgID,
+		roleKey,
+	); err != nil {
+		return orgdomain.StaffMember{}, fmt.Errorf("upsert staff membership: %w", err)
+	}
+
+	if err := tx.Commit(); err != nil {
+		return orgdomain.StaffMember{}, fmt.Errorf("commit create staff tx: %w", err)
+	}
+	committed = true
+
+	member, err := r.GetOrganizationStaffMember(ctx, orgID, userID)
+	if err != nil {
+		return orgdomain.StaffMember{}, err
+	}
+	if member == nil {
+		return orgdomain.StaffMember{}, orgdomain.ErrStaffNotFound
+	}
+	return *member, nil
+}
+
+// UpdateStaffMember updates a staff member's full_name and/or role_key inside organizationID.
+func (r *UserRepo) UpdateStaffMember(ctx context.Context, organizationID, userID string, in orgapp.UpdateStaffRecordInput) (orgdomain.StaffMember, error) {
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return orgdomain.StaffMember{}, fmt.Errorf("begin update staff tx: %w", err)
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_ = tx.Rollback()
+		}
+	}()
+
+	if in.FullName != nil {
+		if _, err := tx.ExecContext(ctx, `
+UPDATE platform.users SET full_name = $1, updated_at = NOW() WHERE id = $2`,
+			strings.TrimSpace(*in.FullName), strings.TrimSpace(userID),
+		); err != nil {
+			return orgdomain.StaffMember{}, fmt.Errorf("update staff full name: %w", err)
+		}
+	}
+	if in.RoleKey != nil {
+		res, err := tx.ExecContext(ctx, `
+UPDATE platform.organization_memberships
+SET role_key = $1, updated_at = NOW()
+WHERE organization_id = $2 AND user_id = $3`,
+			strings.ToUpper(strings.TrimSpace(*in.RoleKey)),
+			strings.TrimSpace(organizationID),
+			strings.TrimSpace(userID),
+		)
+		if err != nil {
+			return orgdomain.StaffMember{}, fmt.Errorf("update staff role: %w", err)
+		}
+		if affected, _ := res.RowsAffected(); affected == 0 {
+			return orgdomain.StaffMember{}, orgdomain.ErrStaffNotFound
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return orgdomain.StaffMember{}, fmt.Errorf("commit update staff tx: %w", err)
+	}
+	committed = true
+
+	member, err := r.GetOrganizationStaffMember(ctx, organizationID, userID)
+	if err != nil {
+		return orgdomain.StaffMember{}, err
+	}
+	if member == nil {
+		return orgdomain.StaffMember{}, orgdomain.ErrStaffNotFound
+	}
+	return *member, nil
+}
+
+// SetStaffMembershipStatus updates a staff member's membership status (e.g., INACTIVE or ACTIVE).
+func (r *UserRepo) SetStaffMembershipStatus(ctx context.Context, organizationID, userID, status string) (orgdomain.StaffMember, error) {
+	res, err := r.db.ExecContext(ctx, `
+UPDATE platform.organization_memberships
+SET status = $1, updated_at = NOW()
+WHERE organization_id = $2 AND user_id = $3`,
+		strings.ToUpper(strings.TrimSpace(status)),
+		strings.TrimSpace(organizationID),
+		strings.TrimSpace(userID),
+	)
+	if err != nil {
+		return orgdomain.StaffMember{}, fmt.Errorf("update staff membership status: %w", err)
+	}
+	if affected, _ := res.RowsAffected(); affected == 0 {
+		return orgdomain.StaffMember{}, orgdomain.ErrStaffNotFound
+	}
+	member, err := r.GetOrganizationStaffMember(ctx, organizationID, userID)
+	if err != nil {
+		return orgdomain.StaffMember{}, err
+	}
+	if member == nil {
+		return orgdomain.StaffMember{}, orgdomain.ErrStaffNotFound
+	}
+	return *member, nil
+}
+
+// UpdateUserPasswordHash updates a user's password hash and must_change_password flag.
+func (r *UserRepo) UpdateUserPasswordHash(ctx context.Context, userID, passwordHash string, mustChange bool) error {
+	return r.UpdatePassword(ctx, userID, passwordHash, mustChange, time.Now().UTC())
+}
+
 func (r *UserRepo) isPlatformAdmin(ctx context.Context, userID, email string) (bool, error) {
+	// Authoritative DB governance: check platform.platform_admins FIRST.
+	// If a row exists, its is_active flag is strictly authoritative (is_active=FALSE blocks auth
+	// even if the email is configured in PLATFORM_ADMIN_EMAILS).
+	var isActive bool
+	err := r.db.QueryRowContext(ctx, `
+SELECT is_active
+FROM platform.platform_admins
+WHERE user_id = $1`,
+		strings.TrimSpace(userID),
+	).Scan(&isActive)
+	if err == nil {
+		return isActive, nil
+	}
+	if !errors.Is(err, sql.ErrNoRows) && !platformIsPgCode(err, platformPgCodeUndefinedTable) {
+		return false, fmt.Errorf("check platform admin status: %w", err)
+	}
+
+	// No row exists in platform.platform_admins: fall back to PLATFORM_ADMIN_EMAILS
+	// ONLY when explicitly permitted (APP_ENV == "local").
+	if !r.allowEnvAdminFallback {
+		return false, nil
+	}
 	norm := strings.ToLower(strings.TrimSpace(email))
 	r.mu.RLock()
 	configured := r.platformAdminEmails[norm]
 	r.mu.RUnlock()
-	if configured {
-		return true, nil
-	}
-
-	var exists bool
-	err := r.db.QueryRowContext(ctx, `
-SELECT EXISTS (
-	SELECT 1 FROM platform.platform_admins
-	WHERE user_id = $1 AND is_active = TRUE
-)`,
-		userID,
-	).Scan(&exists)
-	if err != nil {
-		if platformIsPgCode(err, platformPgCodeUndefinedTable) {
-			return false, nil
-		}
-		return false, fmt.Errorf("check platform admin status: %w", err)
-	}
-	return exists, nil
+	return configured, nil
 }
 
 // MembershipDirectory adapts *UserRepo to organizations/application.MembershipDirectory.
@@ -684,6 +1038,54 @@ WHERE user_id = $2 AND revoked_at IS NULL`,
 	return nil
 }
 
+// RevokeOtherByUser revokes all active sessions for a user except keepSessionID.
+func (r *SessionRepo) RevokeOtherByUser(ctx context.Context, userID, keepSessionID string, revokedAt time.Time) error {
+	_, err := r.db.ExecContext(ctx, `
+UPDATE platform.sessions
+SET revoked_at = COALESCE(revoked_at, $1)
+WHERE user_id = $2 AND id <> $3 AND revoked_at IS NULL`,
+		revokedAt.UTC(),
+		userID,
+		keepSessionID,
+	)
+	if err != nil {
+		return fmt.Errorf("revoke other user sessions: %w", err)
+	}
+	return nil
+}
+
+// RevokeByOrganization revokes ONLY active sessions scoped to organizationID,
+// preserving unrelated organization sessions for multi-org users.
+func (r *SessionRepo) RevokeByOrganization(ctx context.Context, organizationID string, revokedAt time.Time) error {
+	_, err := r.db.ExecContext(ctx, `
+UPDATE platform.sessions
+SET revoked_at = COALESCE(revoked_at, $1)
+WHERE active_organization_id = $2 AND revoked_at IS NULL`,
+		revokedAt.UTC(),
+		strings.TrimSpace(organizationID),
+	)
+	if err != nil {
+		return fmt.Errorf("revoke organization sessions: %w", err)
+	}
+	return nil
+}
+
+// RevokeByUserAndOrganization revokes all active sessions for userID scoped to organizationID.
+func (r *SessionRepo) RevokeByUserAndOrganization(ctx context.Context, userID, organizationID string, revokedAt time.Time) error {
+	_, err := r.db.ExecContext(ctx, `
+UPDATE platform.sessions
+SET revoked_at = COALESCE(revoked_at, $1)
+WHERE user_id = $2 AND active_organization_id = $3 AND revoked_at IS NULL`,
+		revokedAt.UTC(),
+		strings.TrimSpace(userID),
+		strings.TrimSpace(organizationID),
+	)
+	if err != nil {
+		return fmt.Errorf("revoke user organization sessions: %w", err)
+	}
+	return nil
+}
+
 func scanSession(row *sql.Row) (*authdomain.Session, error) {
 	var (
 		s         authdomain.Session
@@ -743,11 +1145,13 @@ func NewOrganizationRepo(db *sql.DB) (*OrganizationRepo, error) {
 }
 
 const orgSelectColumns = `
-	o.id, o.slug, o.schema_name, o.business_name, o.business_category,
-	o.status, o.provisioning_status, o.schema_version,
+	o.id, o.slug, o.schema_name, o.business_name, o.trade_name, o.business_category,
+	o.contact_phone, o.contact_email,
+	o.status, o.suspended_at, o.suspended_reason, o.archived_at,
+	o.provisioning_status, o.schema_version,
 	o.country_code, o.currency_code, o.timezone, o.locale,
 	o.ref_prefix, o.ref_padding, o.ref_include_year,
-	o.primary_color, o.secondary_color, o.accent_color, o.logo_s3_key, o.branding_version,
+	o.primary_color, o.secondary_color, o.accent_color, o.logo_s3_key, o.logo_url, o.branding_version,
 	o.created_at, o.updated_at,
 	owner_info.owner_user_id, owner_info.owner_email
 FROM platform.organizations o
@@ -883,27 +1287,40 @@ func (r *OrganizationRepo) Update(ctx context.Context, org orgdomain.Organizatio
 	res, err := r.db.ExecContext(ctx, `
 UPDATE platform.organizations
 SET business_name = $1,
-    business_category = $2,
-    status = $3,
-    provisioning_status = $4,
-    schema_version = $5,
-    country_code = $6,
-    currency_code = $7,
-    timezone = $8,
-    locale = $9,
-    ref_prefix = $10,
-    ref_padding = $11,
-    ref_include_year = $12,
-    primary_color = $13,
-    secondary_color = $14,
-    accent_color = $15,
-    logo_s3_key = $16,
-    branding_version = $17,
-    updated_at = $18
-WHERE id = $19`,
+    trade_name = $2,
+    business_category = $3,
+    contact_phone = $4,
+    contact_email = $5,
+    status = $6,
+    suspended_at = $7,
+    suspended_reason = $8,
+    archived_at = $9,
+    provisioning_status = $10,
+    schema_version = $11,
+    country_code = $12,
+    currency_code = $13,
+    timezone = $14,
+    locale = $15,
+    ref_prefix = $16,
+    ref_padding = $17,
+    ref_include_year = $18,
+    primary_color = $19,
+    secondary_color = $20,
+    accent_color = $21,
+    logo_s3_key = $22,
+    logo_url = $23,
+    branding_version = $24,
+    updated_at = $25
+WHERE id = $26`,
 		strings.TrimSpace(org.BusinessName),
+		platformNullIfEmpty(org.TradeName),
 		category,
+		platformNullIfEmpty(org.ContactPhone),
+		platformNullIfEmpty(org.ContactEmail),
 		string(org.Status),
+		platformNullTime(org.SuspendedAt),
+		platformNullIfEmpty(org.SuspendedReason),
+		platformNullTime(org.ArchivedAt),
 		string(org.ProvisioningStatus),
 		org.SchemaVersion,
 		strings.ToUpper(strings.TrimSpace(org.CountryCode)),
@@ -917,6 +1334,7 @@ WHERE id = $19`,
 		strings.TrimSpace(org.Branding.SecondaryColor),
 		platformNullIfEmpty(org.Branding.AccentColor),
 		platformNullIfEmpty(org.Branding.LogoS3Key),
+		platformNullIfEmpty(org.Branding.LogoURL),
 		brandingVersion,
 		org.UpdatedAt.UTC(),
 		org.ID,
@@ -1032,25 +1450,38 @@ type platformRowScanner interface {
 
 func scanOrganization(s platformRowScanner) (orgdomain.Organization, error) {
 	var (
-		org            orgdomain.Organization
-		status         string
-		provStatus     string
-		countryCode    string
-		currencyCode   string
-		primaryColor   string
-		secondaryColor string
-		accentColor    sql.NullString
-		logoS3Key      sql.NullString
-		ownerUserID    sql.NullString
-		ownerEmail     sql.NullString
+		org             orgdomain.Organization
+		tradeName       sql.NullString
+		contactPhone    sql.NullString
+		contactEmail    sql.NullString
+		status          string
+		suspendedAt     sql.NullTime
+		suspendedReason sql.NullString
+		archivedAt      sql.NullTime
+		provStatus      string
+		countryCode     string
+		currencyCode    string
+		primaryColor    string
+		secondaryColor  string
+		accentColor     sql.NullString
+		logoS3Key       sql.NullString
+		logoURL         sql.NullString
+		ownerUserID     sql.NullString
+		ownerEmail      sql.NullString
 	)
 	err := s.Scan(
 		&org.ID,
 		&org.Slug,
 		&org.SchemaName,
 		&org.BusinessName,
+		&tradeName,
 		&org.BusinessCategory,
+		&contactPhone,
+		&contactEmail,
 		&status,
+		&suspendedAt,
+		&suspendedReason,
+		&archivedAt,
 		&provStatus,
 		&org.SchemaVersion,
 		&countryCode,
@@ -1064,6 +1495,7 @@ func scanOrganization(s platformRowScanner) (orgdomain.Organization, error) {
 		&secondaryColor,
 		&accentColor,
 		&logoS3Key,
+		&logoURL,
 		&org.Branding.BrandingVersion,
 		&org.CreatedAt,
 		&org.UpdatedAt,
@@ -1073,7 +1505,27 @@ func scanOrganization(s platformRowScanner) (orgdomain.Organization, error) {
 	if err != nil {
 		return orgdomain.Organization{}, err
 	}
+	if tradeName.Valid {
+		org.TradeName = tradeName.String
+	}
+	if contactPhone.Valid {
+		org.ContactPhone = contactPhone.String
+	}
+	if contactEmail.Valid {
+		org.ContactEmail = contactEmail.String
+	}
 	org.Status = orgdomain.OrganizationStatus(status)
+	if suspendedAt.Valid {
+		t := suspendedAt.Time.UTC()
+		org.SuspendedAt = &t
+	}
+	if suspendedReason.Valid {
+		org.SuspendedReason = suspendedReason.String
+	}
+	if archivedAt.Valid {
+		t := archivedAt.Time.UTC()
+		org.ArchivedAt = &t
+	}
 	org.ProvisioningStatus = orgdomain.ProvisioningStatus(provStatus)
 	org.CountryCode = strings.TrimSpace(countryCode)
 	org.CurrencyCode = strings.TrimSpace(currencyCode)
@@ -1085,6 +1537,9 @@ func scanOrganization(s platformRowScanner) (orgdomain.Organization, error) {
 	if logoS3Key.Valid {
 		org.Branding.LogoS3Key = logoS3Key.String
 	}
+	if logoURL.Valid {
+		org.Branding.LogoURL = logoURL.String
+	}
 	if ownerUserID.Valid {
 		org.OwnerUserID = ownerUserID.String
 	}
@@ -1092,6 +1547,178 @@ func scanOrganization(s platformRowScanner) (orgdomain.Organization, error) {
 		org.OwnerEmail = ownerEmail.String
 	}
 	return org, nil
+}
+
+// ---------------------------------------------------------------------------
+// AuditLogRepo (platform.audit_logs)
+// ---------------------------------------------------------------------------
+
+// AuditLogRepo implements organizations/application.AuditLogRepository against platform.audit_logs.
+type AuditLogRepo struct {
+	db *sql.DB
+}
+
+// NewAuditLogRepo constructs a PostgreSQL-backed AuditLogRepo.
+func NewAuditLogRepo(db *sql.DB) (*AuditLogRepo, error) {
+	if db == nil {
+		return nil, errors.New("postgres audit log repo requires non-nil *sql.DB")
+	}
+	return &AuditLogRepo{db: db}, nil
+}
+
+// Record inserts an immutable platform audit log entry into platform.audit_logs.
+func (r *AuditLogRepo) Record(ctx context.Context, entry orgdomain.PlatformAuditLog) error {
+	id := strings.TrimSpace(entry.ID)
+	if id == "" {
+		var err error
+		id, err = platformNewUUIDv7(time.Now().UTC())
+		if err != nil {
+			return err
+		}
+	}
+	var beforeBytes, afterBytes any
+	if entry.BeforeJSON != nil {
+		if b, err := json.Marshal(entry.BeforeJSON); err == nil {
+			beforeBytes = string(b)
+		}
+	}
+	if entry.AfterJSON != nil {
+		if b, err := json.Marshal(entry.AfterJSON); err == nil {
+			afterBytes = string(b)
+		}
+	}
+	result := strings.TrimSpace(entry.Result)
+	if result == "" {
+		result = "SUCCESS"
+	}
+	createdAt := entry.CreatedAt
+	if createdAt.IsZero() {
+		createdAt = time.Now().UTC()
+	}
+
+	_, err := r.db.ExecContext(ctx, `
+INSERT INTO platform.audit_logs (
+	id, actor_user_id, actor_email, actor_audience, action,
+	target_organization_id, target_resource_type, target_resource_id,
+	reason, before_json, after_json, request_id, result, created_at
+) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10::jsonb, $11::jsonb, $12, $13, $14)`,
+		id,
+		nullableUUID(entry.ActorUserID),
+		platformNullIfEmpty(entry.ActorEmail),
+		platformNullIfEmpty(entry.ActorAudience),
+		strings.TrimSpace(entry.Action),
+		nullableUUID(entry.TargetOrganizationID),
+		platformNullIfEmpty(entry.TargetResourceType),
+		platformNullIfEmpty(entry.TargetResourceID),
+		platformNullIfEmpty(entry.Reason),
+		beforeBytes,
+		afterBytes,
+		platformNullIfEmpty(entry.RequestID),
+		result,
+		createdAt.UTC(),
+	)
+	if err != nil {
+		if platformIsPgCode(err, platformPgCodeUndefinedTable) {
+			return nil
+		}
+		return fmt.Errorf("insert platform audit log: %w", err)
+	}
+	return nil
+}
+
+// ListByOrganization returns recent platform audit logs for organizationID in reverse chronological order.
+func (r *AuditLogRepo) ListByOrganization(ctx context.Context, organizationID string, limit int) ([]orgdomain.PlatformAuditLog, error) {
+	if limit <= 0 {
+		limit = 25
+	}
+	rows, err := r.db.QueryContext(ctx, `
+SELECT id::text, actor_user_id::text, actor_email, actor_audience, action,
+       target_organization_id::text, target_resource_type, target_resource_id,
+       reason, before_json, after_json, request_id, result, created_at
+FROM platform.audit_logs
+WHERE target_organization_id = $1
+ORDER BY created_at DESC
+LIMIT $2`,
+		strings.TrimSpace(organizationID),
+		limit,
+	)
+	if err != nil {
+		if platformIsPgCode(err, platformPgCodeUndefinedTable) {
+			return []orgdomain.PlatformAuditLog{}, nil
+		}
+		return nil, fmt.Errorf("list platform audit logs: %w", err)
+	}
+	defer rows.Close()
+
+	out := make([]orgdomain.PlatformAuditLog, 0)
+	for rows.Next() {
+		var (
+			a             orgdomain.PlatformAuditLog
+			actorUserID   sql.NullString
+			actorEmail    sql.NullString
+			actorAudience sql.NullString
+			targetOrgID   sql.NullString
+			resourceType  sql.NullString
+			resourceID    sql.NullString
+			reason        sql.NullString
+			beforeRaw     []byte
+			afterRaw      []byte
+			requestID     sql.NullString
+		)
+		if err := rows.Scan(
+			&a.ID,
+			&actorUserID,
+			&actorEmail,
+			&actorAudience,
+			&a.Action,
+			&targetOrgID,
+			&resourceType,
+			&resourceID,
+			&reason,
+			&beforeRaw,
+			&afterRaw,
+			&requestID,
+			&a.Result,
+			&a.CreatedAt,
+		); err != nil {
+			return nil, fmt.Errorf("scan platform audit log: %w", err)
+		}
+		if actorUserID.Valid {
+			a.ActorUserID = actorUserID.String
+		}
+		if actorEmail.Valid {
+			a.ActorEmail = actorEmail.String
+		}
+		if actorAudience.Valid {
+			a.ActorAudience = actorAudience.String
+		}
+		if targetOrgID.Valid {
+			a.TargetOrganizationID = targetOrgID.String
+		}
+		if resourceType.Valid {
+			a.TargetResourceType = resourceType.String
+		}
+		if resourceID.Valid {
+			a.TargetResourceID = resourceID.String
+		}
+		if reason.Valid {
+			a.Reason = reason.String
+		}
+		if requestID.Valid {
+			a.RequestID = requestID.String
+		}
+		if len(beforeRaw) > 0 {
+			_ = json.Unmarshal(beforeRaw, &a.BeforeJSON)
+		}
+		if len(afterRaw) > 0 {
+			_ = json.Unmarshal(afterRaw, &a.AfterJSON)
+		}
+		out = append(out, a)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate platform audit logs: %w", err)
+	}
+	return out, nil
 }
 
 // ---------------------------------------------------------------------------
@@ -1650,6 +2277,132 @@ func scanTourProgress(s platformRowScanner, orgID string) (tourdomain.TourProgre
 		p.SkippedAt = &t
 	}
 	return p, nil
+}
+
+// ---------------------------------------------------------------------------
+// PasswordResetTokenRepo
+// ---------------------------------------------------------------------------
+
+// PasswordResetTokenRepo implements auth/application.PasswordResetTokenRepository
+// against platform.password_reset_tokens.
+type PasswordResetTokenRepo struct {
+	db *sql.DB
+}
+
+// NewPasswordResetTokenRepo constructs a PostgreSQL-backed PasswordResetTokenRepo.
+func NewPasswordResetTokenRepo(db *sql.DB) (*PasswordResetTokenRepo, error) {
+	if db == nil {
+		return nil, errors.New("postgres password reset token repo requires non-nil *sql.DB")
+	}
+	return &PasswordResetTokenRepo{db: db}, nil
+}
+
+// CreateAndSupersede atomically supersedes prior unused reset tokens for (user_id, audience)
+// and inserts the new hashed token.
+func (r *PasswordResetTokenRepo) CreateAndSupersede(ctx context.Context, token authdomain.PasswordResetToken, supersededAt time.Time) error {
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin password reset token tx: %w", err)
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_ = tx.Rollback()
+		}
+	}()
+
+	ts := supersededAt.UTC()
+	if _, err := tx.ExecContext(ctx, `
+UPDATE platform.password_reset_tokens
+SET superseded_at = $3
+WHERE user_id = $1
+  AND audience = $2
+  AND consumed_at IS NULL
+  AND superseded_at IS NULL`,
+		strings.TrimSpace(token.UserID),
+		string(token.Audience),
+		ts,
+	); err != nil {
+		return fmt.Errorf("supersede prior password reset tokens: %w", err)
+	}
+
+	createdAt := token.CreatedAt
+	if createdAt.IsZero() {
+		createdAt = ts
+	}
+	if _, err := tx.ExecContext(ctx, `
+INSERT INTO platform.password_reset_tokens (
+	id, user_id, audience, token_hash, expires_at, requested_ip, created_at
+) VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+		strings.TrimSpace(token.ID),
+		strings.TrimSpace(token.UserID),
+		string(token.Audience),
+		token.TokenHash,
+		token.ExpiresAt.UTC(),
+		platformNullIfEmpty(token.RequestedIP),
+		createdAt.UTC(),
+	); err != nil {
+		return fmt.Errorf("insert password reset token: %w", err)
+	}
+
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit password reset token tx: %w", err)
+	}
+	committed = true
+	return nil
+}
+
+// ConsumeValid atomically marks a valid unconsumed, unsuperseded, unexpired token as consumed.
+func (r *PasswordResetTokenRepo) ConsumeValid(ctx context.Context, tokenHash string, audience authdomain.Audience, now time.Time) (*authdomain.PasswordResetToken, error) {
+	var (
+		tok          authdomain.PasswordResetToken
+		aud          string
+		consumedAt   sql.NullTime
+		supersededAt sql.NullTime
+		reqIP        sql.NullString
+	)
+	err := r.db.QueryRowContext(ctx, `
+UPDATE platform.password_reset_tokens
+SET consumed_at = $3
+WHERE token_hash = $1
+  AND audience = $2
+  AND consumed_at IS NULL
+  AND superseded_at IS NULL
+  AND expires_at > $3
+RETURNING id::text, user_id::text, audience, token_hash, expires_at, consumed_at, superseded_at, requested_ip, created_at`,
+		tokenHash,
+		string(audience),
+		now.UTC(),
+	).Scan(
+		&tok.ID,
+		&tok.UserID,
+		&aud,
+		&tok.TokenHash,
+		&tok.ExpiresAt,
+		&consumedAt,
+		&supersededAt,
+		&reqIP,
+		&tok.CreatedAt,
+	)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("consume password reset token: %w", err)
+	}
+	tok.Audience = authdomain.Audience(aud)
+	if consumedAt.Valid {
+		t := consumedAt.Time.UTC()
+		tok.ConsumedAt = &t
+	}
+	if supersededAt.Valid {
+		t := supersededAt.Time.UTC()
+		tok.SupersededAt = &t
+	}
+	if reqIP.Valid {
+		tok.RequestedIP = reqIP.String
+	}
+	return &tok, nil
 }
 
 // ---------------------------------------------------------------------------

@@ -3,8 +3,8 @@ package transport
 import (
 	"encoding/json"
 	"errors"
-	"net"
 	"net/http"
+	"net/netip"
 	"strings"
 	"sync"
 	"time"
@@ -12,6 +12,7 @@ import (
 	authtransport "github.com/tevvit/tevvit-backend/internal/modules/auth/transport"
 	"github.com/tevvit/tevvit-backend/internal/modules/tracking/application"
 	"github.com/tevvit/tevvit-backend/internal/modules/tracking/domain"
+	"github.com/tevvit/tevvit-backend/internal/platform/netiputil"
 )
 
 // Handler exposes staff-authenticated tracking link management and unauthenticated public customer portal endpoints.
@@ -251,12 +252,16 @@ func (h Handler) SubmitPublicQuotationDecision(w http.ResponseWriter, r *http.Re
 	})
 }
 
-// PublicRateLimiter enforces per-IP fixed-window rate limiting on unauthenticated /api/v1/public/track/* endpoints.
+// PublicRateLimiter enforces memory-bounded per-IP fixed-window rate limiting on unauthenticated
+// /api/v1/public/track/* endpoints, resolving client IPs via trusted-proxy-aware netiputil.ClientIP.
 type PublicRateLimiter struct {
-	mu      sync.Mutex
-	maxReq  int
-	window  time.Duration
-	buckets map[string]*rateBucket
+	mu              sync.Mutex
+	maxReq          int
+	maxKeys         int
+	window          time.Duration
+	trustedPrefixes []netip.Prefix
+	lastSweep       time.Time
+	buckets         map[string]*rateBucket
 }
 
 type rateBucket struct {
@@ -265,29 +270,66 @@ type rateBucket struct {
 }
 
 // NewPublicRateLimiter constructs a per-IP rate limiter for public tracking routes.
-func NewPublicRateLimiter(maxReq int, window time.Duration) *PublicRateLimiter {
+// Optionally accepts trusted proxy IP/CIDR entries; empty means trust NO proxy.
+func NewPublicRateLimiter(maxReq int, window time.Duration, trustedProxies ...string) *PublicRateLimiter {
 	if maxReq <= 0 {
 		maxReq = 60
 	}
 	if window <= 0 {
 		window = time.Minute
 	}
+	prefixes, err := netiputil.ParseTrustedProxies(trustedProxies)
+	if err != nil {
+		prefixes = nil
+	}
 	return &PublicRateLimiter{
-		maxReq:  maxReq,
-		window:  window,
-		buckets: make(map[string]*rateBucket),
+		maxReq:          maxReq,
+		maxKeys:         10000,
+		window:          window,
+		trustedPrefixes: prefixes,
+		buckets:         make(map[string]*rateBucket),
 	}
 }
 
 // Middleware wraps an http.Handler with per-IP rate limiting.
 func (rl *PublicRateLimiter) Middleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		ip := extractClientIP(r)
+		ip := netiputil.ClientIP(r, rl.trustedPrefixes)
 		now := time.Now().UTC()
 
 		rl.mu.Lock()
+		if rl.lastSweep.IsZero() {
+			rl.lastSweep = now
+		} else if now.Sub(rl.lastSweep) >= rl.window {
+			for k, b := range rl.buckets {
+				if now.After(b.resetAt) {
+					delete(rl.buckets, k)
+				}
+			}
+			rl.lastSweep = now
+		}
 		b, ok := rl.buckets[ip]
 		if !ok || now.After(b.resetAt) {
+			if !ok && len(rl.buckets) >= rl.maxKeys {
+				for k, bucket := range rl.buckets {
+					if now.After(bucket.resetAt) {
+						delete(rl.buckets, k)
+					}
+				}
+				if len(rl.buckets) >= rl.maxKeys {
+					toEvict := rl.maxKeys / 10
+					if toEvict < 1 {
+						toEvict = 1
+					}
+					for k := range rl.buckets {
+						delete(rl.buckets, k)
+						toEvict--
+						if toEvict <= 0 {
+							break
+						}
+					}
+				}
+			}
 			b = &rateBucket{count: 0, resetAt: now.Add(rl.window)}
 			rl.buckets[ip] = b
 		}
@@ -301,20 +343,6 @@ func (rl *PublicRateLimiter) Middleware(next http.Handler) http.Handler {
 		}
 		next.ServeHTTP(w, r)
 	})
-}
-
-func extractClientIP(r *http.Request) string {
-	if xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); xff != "" {
-		if idx := strings.IndexByte(xff, ','); idx > 0 {
-			return strings.TrimSpace(xff[:idx])
-		}
-		return xff
-	}
-	host, _, err := net.SplitHostPort(strings.TrimSpace(r.RemoteAddr))
-	if err == nil && host != "" {
-		return host
-	}
-	return strings.TrimSpace(r.RemoteAddr)
 }
 
 func nullableString(s string) *string {

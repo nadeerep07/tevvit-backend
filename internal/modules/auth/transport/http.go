@@ -29,14 +29,32 @@ type loginRequest struct {
 }
 
 type refreshRequest struct {
-	RefreshToken string `json:"refresh_token"`
-	ClientType   string `json:"client_type,omitempty"`
+	RefreshToken string          `json:"refresh_token"`
+	Audience     domain.Audience `json:"audience,omitempty"`
+	ClientType   string          `json:"client_type,omitempty"`
+}
+
+type changePasswordRequest struct {
+	CurrentPassword string `json:"current_password"`
+	NewPassword     string `json:"new_password"`
+}
+
+type forgotPasswordRequest struct {
+	Email    string          `json:"email"`
+	Audience domain.Audience `json:"audience,omitempty"`
+}
+
+type resetPasswordRequest struct {
+	Token       string          `json:"token"`
+	Audience    domain.Audience `json:"audience,omitempty"`
+	NewPassword string          `json:"new_password"`
 }
 
 type authResponse struct {
-	AccessToken      string `json:"access_token"`
-	RefreshToken     string `json:"refresh_token,omitempty"`
-	ExpiresInSeconds int    `json:"expires_in_seconds"`
+	AccessToken        string `json:"access_token"`
+	RefreshToken       string `json:"refresh_token,omitempty"`
+	ExpiresInSeconds   int    `json:"expires_in_seconds"`
+	MustChangePassword bool   `json:"must_change_password"`
 }
 
 // Login handles POST /api/v1/auth/login.
@@ -58,14 +76,16 @@ func (h Handler) Login(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if err := h.setAuthCookies(w, res.RefreshToken); err != nil {
+	refreshCookie, csrfCookie := ResolveCookieNames(r, res.Identity.Audience)
+	if err := h.setAuthCookies(w, refreshCookie, csrfCookie, res.RefreshToken); err != nil {
 		writeError(w, r, http.StatusInternalServerError, "INTERNAL_ERROR", "Unable to issue session cookies.")
 		return
 	}
 
 	resp := authResponse{
-		AccessToken:      res.AccessToken,
-		ExpiresInSeconds: res.ExpiresInSeconds,
+		AccessToken:        res.AccessToken,
+		ExpiresInSeconds:   res.ExpiresInSeconds,
+		MustChangePassword: res.MustChangePassword,
 	}
 	if !strings.EqualFold(req.ClientType, "web") {
 		resp.RefreshToken = res.RefreshToken
@@ -86,17 +106,23 @@ func (h Handler) Refresh(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	scopedRefreshCookie, scopedCSRFCookie := ResolveCookieNames(r, req.Audience)
 	rawToken := strings.TrimSpace(req.RefreshToken)
 	usedCookie := false
 	if rawToken == "" {
-		cookie, err := r.Cookie(RefreshCookieName)
+		cookie, err := r.Cookie(scopedRefreshCookie)
+		activeCSRF := scopedCSRFCookie
+		if (err != nil || strings.TrimSpace(cookie.Value) == "") && scopedRefreshCookie != RefreshCookieName {
+			cookie, err = r.Cookie(RefreshCookieName)
+			activeCSRF = CSRFCookieName
+		}
 		if err != nil || strings.TrimSpace(cookie.Value) == "" {
 			writeError(w, r, http.StatusUnauthorized, "INVALID_TOKEN", "Refresh token is required.")
 			return
 		}
 		// Enforce double-submit CSRF when authenticating refresh via ambient HttpOnly cookie.
 		if _, hasBearer := extractBearerToken(r); !hasBearer {
-			if !validateDoubleSubmitCSRF(r) {
+			if !validateDoubleSubmitCSRFForCookie(r, activeCSRF) {
 				writeError(w, r, http.StatusForbidden, "CSRF_INVALID", "Missing or invalid CSRF token.")
 				return
 			}
@@ -108,26 +134,57 @@ func (h Handler) Refresh(w http.ResponseWriter, r *http.Request) {
 	res, err := h.Service.Refresh(r.Context(), rawToken)
 	if err != nil {
 		if errors.Is(err, domain.ErrRefreshTokenReused) {
-			h.clearAuthCookies(w)
+			h.clearAuthCookies(w, scopedRefreshCookie, scopedCSRFCookie)
 		}
 		writeAuthError(w, r, err)
 		return
 	}
 
-	if err := h.setAuthCookies(w, res.RefreshToken); err != nil {
+	outRefreshCookie, outCSRFCookie := ResolveCookieNames(r, res.Identity.Audience)
+	if err := h.setAuthCookies(w, outRefreshCookie, outCSRFCookie, res.RefreshToken); err != nil {
 		writeError(w, r, http.StatusInternalServerError, "INTERNAL_ERROR", "Unable to rotate session cookies.")
 		return
 	}
 
 	resp := authResponse{
-		AccessToken:      res.AccessToken,
-		ExpiresInSeconds: res.ExpiresInSeconds,
+		AccessToken:        res.AccessToken,
+		ExpiresInSeconds:   res.ExpiresInSeconds,
+		MustChangePassword: res.MustChangePassword,
 	}
 	if !usedCookie && !strings.EqualFold(req.ClientType, "web") {
 		resp.RefreshToken = res.RefreshToken
 	}
 
 	writeJSON(w, http.StatusOK, resp)
+}
+
+// ChangePassword handles POST /api/v1/auth/change-password.
+func (h Handler) ChangePassword(w http.ResponseWriter, r *http.Request) {
+	id, ok := IdentityFromContext(r.Context())
+	if !ok {
+		writeError(w, r, http.StatusUnauthorized, "UNAUTHORIZED", "Authentication required.")
+		return
+	}
+
+	var req changePasswordRequest
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16*1024)).Decode(&req); err != nil {
+		writeError(w, r, http.StatusBadRequest, "INVALID_JSON", "Request body must be valid JSON.")
+		return
+	}
+	if strings.TrimSpace(req.CurrentPassword) == "" || strings.TrimSpace(req.NewPassword) == "" {
+		writeError(w, r, http.StatusBadRequest, "VALIDATION_ERROR", "current_password and new_password are required.")
+		return
+	}
+
+	if err := h.Service.ChangePassword(r.Context(), id.UserID, id.SessionID, req.CurrentPassword, req.NewPassword); err != nil {
+		writeAuthError(w, r, err)
+		return
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status":               "password_changed",
+		"must_change_password": false,
+	})
 }
 
 // Logout handles POST /api/v1/auth/logout (204 No Content).
@@ -143,7 +200,8 @@ func (h Handler) Logout(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	h.clearAuthCookies(w)
+	refreshCookie, csrfCookie := ResolveCookieNames(r, id.Audience)
+	h.clearAuthCookies(w, refreshCookie, csrfCookie)
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -160,8 +218,99 @@ func (h Handler) LogoutAll(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	h.clearAuthCookies(w)
+	refreshCookie, csrfCookie := ResolveCookieNames(r, id.Audience)
+	h.clearAuthCookies(w, refreshCookie, csrfCookie)
 	w.WriteHeader(http.StatusNoContent)
+}
+
+// LogoutOther handles POST /api/v1/auth/logout-other (204 No Content).
+func (h Handler) LogoutOther(w http.ResponseWriter, r *http.Request) {
+	id, ok := IdentityFromContext(r.Context())
+	if !ok {
+		writeError(w, r, http.StatusUnauthorized, "UNAUTHORIZED", "Authentication required.")
+		return
+	}
+
+	if err := h.Service.LogoutOther(r.Context(), id.UserID, id.SessionID); err != nil {
+		writeError(w, r, http.StatusInternalServerError, "INTERNAL_ERROR", "Unable to revoke other user sessions.")
+		return
+	}
+
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// RecoveryConfig handles GET /api/v1/auth/recovery-config.
+func (h Handler) RecoveryConfig(w http.ResponseWriter, _ *http.Request) {
+	enabled := h.Service != nil && h.Service.EmailRecoveryEnabled()
+	mode := "admin_assisted"
+	msg := "Email password recovery is not configured. Please contact your organization owner or Tevvit platform administrator for assistance."
+	if enabled {
+		mode = "email"
+		msg = "Password recovery instructions can be sent to your registered email address."
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"email_recovery_enabled": enabled,
+		"recovery_mode":          mode,
+		"message":                msg,
+	})
+}
+
+// ForgotPassword handles POST /api/v1/auth/forgot-password.
+func (h Handler) ForgotPassword(w http.ResponseWriter, r *http.Request) {
+	var req forgotPasswordRequest
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16*1024)).Decode(&req); err != nil {
+		writeError(w, r, http.StatusBadRequest, "INVALID_JSON", "Request body must be valid JSON.")
+		return
+	}
+	if strings.TrimSpace(req.Email) == "" {
+		writeError(w, r, http.StatusBadRequest, "VALIDATION_ERROR", "email is required.")
+		return
+	}
+
+	err := h.Service.ForgotPassword(r.Context(), application.ForgotPasswordInput{
+		Email:       req.Email,
+		Audience:    req.Audience,
+		RequestedIP: r.RemoteAddr,
+		RequestID:   r.Header.Get("X-Request-ID"),
+	})
+	if err != nil {
+		writeAuthError(w, r, err)
+		return
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status":  "accepted",
+		"message": "If an account matches this email, recovery instructions have been sent.",
+	})
+}
+
+// ResetPassword handles POST /api/v1/auth/reset-password.
+func (h Handler) ResetPassword(w http.ResponseWriter, r *http.Request) {
+	var req resetPasswordRequest
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16*1024)).Decode(&req); err != nil {
+		writeError(w, r, http.StatusBadRequest, "INVALID_JSON", "Request body must be valid JSON.")
+		return
+	}
+	if strings.TrimSpace(req.Token) == "" || strings.TrimSpace(req.NewPassword) == "" {
+		writeError(w, r, http.StatusBadRequest, "VALIDATION_ERROR", "token and new_password are required.")
+		return
+	}
+
+	err := h.Service.ResetPassword(r.Context(), application.ResetPasswordInput{
+		Token:       req.Token,
+		Audience:    req.Audience,
+		NewPassword: req.NewPassword,
+		RequestID:   r.Header.Get("X-Request-ID"),
+	})
+	if err != nil {
+		writeAuthError(w, r, err)
+		return
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status":               "password_reset",
+		"must_change_password": false,
+	})
 }
 
 // Me handles GET /api/v1/me.
@@ -181,7 +330,7 @@ func (h Handler) Me(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, profile)
 }
 
-func (h Handler) setAuthCookies(w http.ResponseWriter, rawRefreshToken string) error {
+func (h Handler) setAuthCookies(w http.ResponseWriter, refreshCookieName, csrfCookieName, rawRefreshToken string) error {
 	csrfToken, err := security.GenerateOpaqueToken(32)
 	if err != nil {
 		return err
@@ -193,7 +342,7 @@ func (h Handler) setAuthCookies(w http.ResponseWriter, rawRefreshToken string) e
 	}
 
 	http.SetCookie(w, &http.Cookie{
-		Name:     RefreshCookieName,
+		Name:     refreshCookieName,
 		Value:    rawRefreshToken,
 		Path:     "/api/v1/auth",
 		HttpOnly: true,
@@ -203,7 +352,7 @@ func (h Handler) setAuthCookies(w http.ResponseWriter, rawRefreshToken string) e
 	})
 
 	http.SetCookie(w, &http.Cookie{
-		Name:     CSRFCookieName,
+		Name:     csrfCookieName,
 		Value:    csrfToken,
 		Path:     "/",
 		HttpOnly: false,
@@ -215,9 +364,9 @@ func (h Handler) setAuthCookies(w http.ResponseWriter, rawRefreshToken string) e
 	return nil
 }
 
-func (h Handler) clearAuthCookies(w http.ResponseWriter) {
+func (h Handler) clearAuthCookies(w http.ResponseWriter, refreshCookieName, csrfCookieName string) {
 	http.SetCookie(w, &http.Cookie{
-		Name:     RefreshCookieName,
+		Name:     refreshCookieName,
 		Value:    "",
 		Path:     "/api/v1/auth",
 		HttpOnly: true,
@@ -226,7 +375,7 @@ func (h Handler) clearAuthCookies(w http.ResponseWriter) {
 		MaxAge:   -1,
 	})
 	http.SetCookie(w, &http.Cookie{
-		Name:     CSRFCookieName,
+		Name:     csrfCookieName,
 		Value:    "",
 		Path:     "/",
 		HttpOnly: false,
@@ -242,6 +391,18 @@ func writeAuthError(w http.ResponseWriter, r *http.Request, err error) {
 		writeError(w, r, http.StatusUnauthorized, "INVALID_CREDENTIALS", "Invalid email or password.")
 	case errors.Is(err, domain.ErrAccountInactive):
 		writeError(w, r, http.StatusForbidden, "ACCOUNT_INACTIVE", "Account is inactive.")
+	case errors.Is(err, domain.ErrOrganizationSuspended):
+		writeError(w, r, http.StatusForbidden, "ORGANIZATION_SUSPENDED", "Organization is suspended.")
+	case errors.Is(err, domain.ErrOrganizationArchived):
+		writeError(w, r, http.StatusForbidden, "ORGANIZATION_ARCHIVED", "Organization is archived.")
+	case errors.Is(err, domain.ErrWeakPassword):
+		writeError(w, r, http.StatusBadRequest, "WEAK_PASSWORD", err.Error())
+	case errors.Is(err, domain.ErrPasswordChangeRequired):
+		writeError(w, r, http.StatusForbidden, "PASSWORD_CHANGE_REQUIRED", "You must change your temporary password before continuing.")
+	case errors.Is(err, domain.ErrRecoveryEmailUnavailable):
+		writeError(w, r, http.StatusBadRequest, "RECOVERY_EMAIL_UNAVAILABLE", "Email recovery is not available. Please contact your organization owner or Tevvit administrator for assistance.")
+	case errors.Is(err, domain.ErrInvalidResetToken):
+		writeError(w, r, http.StatusBadRequest, "INVALID_RESET_TOKEN", "Password reset token is invalid, expired, or has already been used.")
 	case errors.Is(err, domain.ErrTokenExpired):
 		writeError(w, r, http.StatusUnauthorized, "TOKEN_EXPIRED", "Authentication token has expired.")
 	case errors.Is(err, domain.ErrRefreshTokenReused):

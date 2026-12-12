@@ -48,4 +48,10 @@ Authorization is strictly enforced by the Go backend on every request. Platform 
 | `PLATFORM_BILLING_ADMIN` | Manage subscription agreements, manual invoices, payment recordings, renewals, grace periods. |
 | `PLATFORM_SUPPORT_OPERATOR` | View organization health, provisioning status, WhatsApp delivery metadata, and audit logs. **No unrestricted access to tenant customer/work-order PII by default.** |
 
+**UI Display Labels (`TEVVIT_ROLE_LABELS`)**: Backend canonical keys remain `owner`, `manager`, `receptionist`, `technician`, and `platform_admin`. UI surfaces present centralized display labels: `Business Admin` (`owner`), `Account Owner` (designated org billing/ownership context), `Manager` (`manager`), `Front Desk` (`receptionist`), `Technician` (`technician`), and `Platform Administrator` (`platform_admin`).
+
+**Staff Credential Reset & Mandatory Change Enforcement**:
+- `POST /api/v1/organization/staff/{user_id}/reset-password` permits authorized `owner` / `manager` users to issue a one-time temporary password (Managers cannot reset Owners; existing staff sessions are immediately revoked and `must_change_password = true` is set).
+- Users with `must_change_password = true` are blocked by backend `RequirePasswordChanged` middleware (`403 PASSWORD_CHANGE_REQUIRED`) from all protected operational routes until completing `POST /api/v1/auth/change-password`.
+
 **Security Mandate**: Super Admin accounts require **MFA before production access**, have **no public self-registration endpoint**, and use separate token audiences from shop applications.

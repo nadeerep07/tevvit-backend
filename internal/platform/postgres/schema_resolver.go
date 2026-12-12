@@ -28,25 +28,36 @@ func NewSchemaResolver(db *sql.DB) (*SchemaResolver, error) {
 	return &SchemaResolver{db: db}, nil
 }
 
-// ResolveSchema looks up the organization's immutable schema_name in platform.organizations
-// and strictly validates it against Tevvit's tenant_<hex> identifier pattern.
+// ResolveSchema looks up the organization's immutable schema_name in platform.organizations,
+// enforces that the organization is neither SUSPENDED nor ARCHIVED, and strictly validates
+// the schema name against Tevvit's tenant_<hex> identifier pattern.
 func (r *SchemaResolver) ResolveSchema(ctx context.Context, organizationID string) (string, error) {
 	orgID := strings.TrimSpace(organizationID)
 	if orgID == "" {
 		return "", orgdomain.ErrOrganizationNotFound
 	}
 
-	var schema string
+	var (
+		schema string
+		status string
+	)
 	err := r.db.QueryRowContext(
 		ctx,
-		`SELECT schema_name FROM platform.organizations WHERE id = $1`,
+		`SELECT schema_name, status FROM platform.organizations WHERE id = $1`,
 		orgID,
-	).Scan(&schema)
+	).Scan(&schema, &status)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return "", orgdomain.ErrOrganizationNotFound
 		}
 		return "", fmt.Errorf("resolve tenant schema for org %s: %w", orgID, err)
+	}
+
+	switch strings.ToUpper(strings.TrimSpace(status)) {
+	case string(orgdomain.OrgStatusSuspended):
+		return "", orgdomain.ErrOrganizationSuspended
+	case string(orgdomain.OrgStatusArchived):
+		return "", orgdomain.ErrOrganizationArchived
 	}
 
 	schema = strings.TrimSpace(schema)

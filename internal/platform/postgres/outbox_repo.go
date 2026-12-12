@@ -10,12 +10,17 @@ import (
 	"strings"
 	"time"
 
+	notifapp "github.com/tevvit/tevvit-backend/internal/modules/notifications/application"
+	notifdomain "github.com/tevvit/tevvit-backend/internal/modules/notifications/domain"
 	"github.com/tevvit/tevvit-backend/internal/platform/integrations"
 	"github.com/tevvit/tevvit-backend/internal/platform/integrations/outbox"
 	"github.com/tevvit/tevvit-backend/internal/platform/tenant"
 )
 
-var _ outbox.OutboxStore = (*OutboxRepo)(nil)
+var (
+	_ outbox.OutboxStore              = (*OutboxRepo)(nil)
+	_ notifapp.NotificationRepository = (*OutboxRepo)(nil)
+)
 
 // outboxPayloadEnvelope stores the job payload alongside rich Go-level metadata inside payload_json
 // so SQL CHECK constraints on notification_outbox.channel and notification_outbox.status are always satisfied.
@@ -578,4 +583,225 @@ func scanOutboxRow(row tenant.Row, organizationID string) (outbox.OutboxJob, err
 		}
 	}
 	return job, nil
+}
+
+// ListByOrganization lists recent notification outbox jobs for organizationID joined with work_orders.reference_id.
+func (r *OutboxRepo) ListByOrganization(ctx context.Context, organizationID, statusFilter string, limit int) (notifdomain.NotificationFeedResult, error) {
+	if limit <= 0 {
+		limit = 50
+	}
+	if limit > 100 {
+		limit = 100
+	}
+	result := notifdomain.NotificationFeedResult{
+		Items: []notifdomain.NotificationFeedItem{},
+	}
+
+	err := withTenantTx(ctx, r.starter, r.schemaLookup, organizationID, func(ctx context.Context, tx tenant.Tx) error {
+		if err := tx.QueryRow(ctx, `
+			SELECT COUNT(*)
+			FROM notification_outbox
+			WHERE status IN ('FAILED', 'DEAD_LETTER')
+		`).Scan(&result.FailedCount); err != nil {
+			return fmt.Errorf("count failed notifications: %w", err)
+		}
+
+		status := strings.ToUpper(strings.TrimSpace(statusFilter))
+		var (
+			countQuery string
+			listQuery  string
+			args       []any
+		)
+		if status == "FAILED" {
+			countQuery = `SELECT COUNT(*) FROM notification_outbox WHERE status IN ('FAILED', 'DEAD_LETTER')`
+			if err := tx.QueryRow(ctx, countQuery).Scan(&result.Total); err != nil {
+				return fmt.Errorf("count filtered notifications: %w", err)
+			}
+			listQuery = `
+				SELECT n.id::text, n.event_type, n.channel, n.work_order_id::text, COALESCE(w.reference_id, ''),
+					n.recipient_e164, n.status, n.attempt_count, n.last_error, n.next_attempt_at, n.created_at, n.updated_at
+				FROM notification_outbox n
+				LEFT JOIN work_orders w ON w.id = n.work_order_id
+				WHERE n.status IN ('FAILED', 'DEAD_LETTER')
+				ORDER BY n.created_at DESC, n.id DESC
+				LIMIT $1`
+			args = []any{limit}
+		} else if status != "" {
+			countQuery = `SELECT COUNT(*) FROM notification_outbox WHERE status = $1`
+			if err := tx.QueryRow(ctx, countQuery, status).Scan(&result.Total); err != nil {
+				return fmt.Errorf("count filtered notifications: %w", err)
+			}
+			listQuery = `
+				SELECT n.id::text, n.event_type, n.channel, n.work_order_id::text, COALESCE(w.reference_id, ''),
+					n.recipient_e164, n.status, n.attempt_count, n.last_error, n.next_attempt_at, n.created_at, n.updated_at
+				FROM notification_outbox n
+				LEFT JOIN work_orders w ON w.id = n.work_order_id
+				WHERE n.status = $1
+				ORDER BY n.created_at DESC, n.id DESC
+				LIMIT $2`
+			args = []any{status, limit}
+		} else {
+			countQuery = `SELECT COUNT(*) FROM notification_outbox`
+			if err := tx.QueryRow(ctx, countQuery).Scan(&result.Total); err != nil {
+				return fmt.Errorf("count notifications: %w", err)
+			}
+			listQuery = `
+				SELECT n.id::text, n.event_type, n.channel, n.work_order_id::text, COALESCE(w.reference_id, ''),
+					n.recipient_e164, n.status, n.attempt_count, n.last_error, n.next_attempt_at, n.created_at, n.updated_at
+				FROM notification_outbox n
+				LEFT JOIN work_orders w ON w.id = n.work_order_id
+				ORDER BY n.created_at DESC, n.id DESC
+				LIMIT $1`
+			args = []any{limit}
+		}
+
+		rows, err := tx.Query(ctx, listQuery, args...)
+		if err != nil {
+			return fmt.Errorf("list organization notifications: %w", err)
+		}
+		defer func() {
+			_ = rows.Close()
+		}()
+
+		items := make([]notifdomain.NotificationFeedItem, 0)
+		for rows.Next() {
+			item, scanErr := scanNotificationFeedItem(rows)
+			if scanErr != nil {
+				return fmt.Errorf("scan notification feed item: %w", scanErr)
+			}
+			items = append(items, item)
+		}
+		if err := rows.Err(); err != nil {
+			return fmt.Errorf("iterate notification feed: %w", err)
+		}
+		result.Items = items
+		return nil
+	})
+	if err != nil {
+		return notifdomain.NotificationFeedResult{}, err
+	}
+	return result, nil
+}
+
+// RetryByID idempotently resets a FAILED or DEAD_LETTER notification outbox job to PENDING with next_attempt_at=NOW().
+func (r *OutboxRepo) RetryByID(ctx context.Context, organizationID, notificationID string, now time.Time) (notifdomain.NotificationFeedItem, error) {
+	if !uuidRegex.MatchString(strings.TrimSpace(notificationID)) {
+		return notifdomain.NotificationFeedItem{}, notifdomain.ErrNotificationNotFound
+	}
+
+	var out notifdomain.NotificationFeedItem
+	err := withTenantTx(ctx, r.starter, r.schemaLookup, organizationID, func(ctx context.Context, tx tenant.Tx) error {
+		var (
+			item        notifdomain.NotificationFeedItem
+			workOrderID sql.NullString
+			lastError   sql.NullString
+			rawPayload  []byte
+		)
+		err := tx.QueryRow(ctx, `
+			SELECT n.id::text, n.event_type, n.channel, n.work_order_id::text, COALESCE(w.reference_id, ''),
+				n.recipient_e164, n.status, n.attempt_count, n.last_error, n.next_attempt_at, n.created_at, n.updated_at,
+				n.payload_json
+			FROM notification_outbox n
+			LEFT JOIN work_orders w ON w.id = n.work_order_id
+			WHERE n.id = $1
+			FOR UPDATE OF n
+		`, notificationID).Scan(
+			&item.ID,
+			&item.EventType,
+			&item.Channel,
+			&workOrderID,
+			&item.WorkOrderReferenceID,
+			&item.RecipientE164,
+			&item.Status,
+			&item.AttemptCount,
+			&lastError,
+			&item.NextAttemptAt,
+			&item.CreatedAt,
+			&item.UpdatedAt,
+			&rawPayload,
+		)
+		if isNoRows(err) {
+			return notifdomain.ErrNotificationNotFound
+		}
+		if err != nil {
+			return fmt.Errorf("load notification for retry: %w", err)
+		}
+		item.WorkOrderID = workOrderID.String
+		item.LastError = lastError.String
+
+		switch item.Status {
+		case "PENDING":
+			// Idempotent retry: already queued for retry.
+			out = item
+			return nil
+		case "FAILED", "DEAD_LETTER":
+		default:
+			return notifdomain.ErrNotificationNotRetryable
+		}
+
+		updatedPayload := "{}"
+		if len(rawPayload) > 0 {
+			var env outboxPayloadEnvelope
+			if json.Unmarshal(rawPayload, &env) == nil {
+				env.Status = string(outbox.StatusPending)
+				if b, mErr := json.Marshal(env); mErr == nil {
+					updatedPayload = string(b)
+				}
+			}
+		}
+
+		ts := now.UTC()
+		if err := tx.Exec(ctx, `
+			UPDATE notification_outbox
+			SET status = 'PENDING',
+				last_error = NULL,
+				next_attempt_at = $2,
+				updated_at = $2,
+				payload_json = $3::jsonb
+			WHERE id = $1
+		`, item.ID, ts, updatedPayload); err != nil {
+			return fmt.Errorf("reset notification outbox job to pending: %w", err)
+		}
+
+		item.Status = "PENDING"
+		item.LastError = ""
+		item.NextAttemptAt = ts
+		item.UpdatedAt = ts
+		out = item
+		return nil
+	})
+	if err != nil {
+		return notifdomain.NotificationFeedItem{}, err
+	}
+	return out, nil
+}
+
+func scanNotificationFeedItem(row tenant.Row) (notifdomain.NotificationFeedItem, error) {
+	var (
+		item        notifdomain.NotificationFeedItem
+		workOrderID sql.NullString
+		lastError   sql.NullString
+	)
+	if err := row.Scan(
+		&item.ID,
+		&item.EventType,
+		&item.Channel,
+		&workOrderID,
+		&item.WorkOrderReferenceID,
+		&item.RecipientE164,
+		&item.Status,
+		&item.AttemptCount,
+		&lastError,
+		&item.NextAttemptAt,
+		&item.CreatedAt,
+		&item.UpdatedAt,
+	); err != nil {
+		return notifdomain.NotificationFeedItem{}, err
+	}
+	item.WorkOrderID = workOrderID.String
+	item.LastError = lastError.String
+	item.NextAttemptAt = item.NextAttemptAt.UTC()
+	item.CreatedAt = item.CreatedAt.UTC()
+	item.UpdatedAt = item.UpdatedAt.UTC()
+	return item, nil
 }

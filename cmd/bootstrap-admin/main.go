@@ -119,11 +119,34 @@ func run(ctx context.Context, cfg bootstrapConfig, logger *slog.Logger) error {
 		return fmt.Errorf("upsert platform admin user: %w", err)
 	}
 
+	// Explicitly ensure authoritative DB governance row in platform.platform_admins is active.
+	adminUser, err := userRepo.FindByEmail(ctx, cfg.Email)
+	if err != nil || adminUser == nil {
+		return fmt.Errorf("verify bootstrapped platform admin user: %w", err)
+	}
+	adminRowID, err := security.NewUUIDv4()
+	if err != nil {
+		return fmt.Errorf("generate platform admin row id: %w", err)
+	}
+	if _, err := db.ExecContext(ctx, `
+INSERT INTO platform.platform_admins (id, user_id, admin_role, is_active, created_at, updated_at)
+VALUES ($1, $2, 'super_admin', TRUE, NOW(), NOW())
+ON CONFLICT (user_id) DO UPDATE SET
+	admin_role = EXCLUDED.admin_role,
+	is_active = TRUE,
+	updated_at = NOW()`,
+		adminRowID,
+		adminUser.ID,
+	); err != nil {
+		return fmt.Errorf("upsert platform.platform_admins row: %w", err)
+	}
+
 	logger.Info("bootstrapped local platform super admin user",
+		"user_id", adminUser.ID,
 		"email", cfg.Email,
 		"full_name", cfg.FullName,
 		"is_platform_admin", true,
-		"note", "ensure PLATFORM_ADMIN_EMAILS includes this email when running cmd/api so audience=platform_admin login is authorized",
+		"platform_admins_table", "active",
 	)
 	return nil
 }

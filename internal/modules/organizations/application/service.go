@@ -83,6 +83,56 @@ type SubscriptionCreator interface {
 	CreateAgreement(ctx context.Context, in subapp.CreateAgreementInput) (subdomain.SubscriptionAgreement, error)
 }
 
+// ActiveSubscriptionReader reads the latest/active subscription agreement for an organization.
+type ActiveSubscriptionReader interface {
+	ListAgreements(ctx context.Context, organizationID string) ([]subdomain.SubscriptionAgreement, error)
+}
+
+// SessionRevoker revokes refresh sessions when an organization is suspended or staff/owner credentials change.
+type SessionRevoker interface {
+	RevokeOrganizationSessions(ctx context.Context, organizationID string) error
+	RevokeUserOrganizationSessions(ctx context.Context, userID, organizationID string) error
+	RevokeAllUserSessions(ctx context.Context, userID string) error
+}
+
+// PasswordHasher hashes passwords using Argon2id.
+type PasswordHasher interface {
+	Hash(password string) (string, error)
+}
+
+// CreateStaffRecordInput is passed to StaffDirectory to create or link a staff user and membership.
+type CreateStaffRecordInput struct {
+	OrganizationID     string
+	Email              string
+	FullName           string
+	Phone              string
+	RoleKey            string
+	PasswordHash       string
+	MustChangePassword bool
+}
+
+// UpdateStaffRecordInput is passed to StaffDirectory to update a staff member's name and/or role.
+type UpdateStaffRecordInput struct {
+	FullName *string
+	RoleKey  *string
+}
+
+// StaffDirectory manages platform users & organization memberships for staff and owner operations.
+type StaffDirectory interface {
+	ListOrganizationStaff(ctx context.Context, organizationID string) ([]domain.StaffMember, error)
+	GetOrganizationStaffMember(ctx context.Context, organizationID, userID string) (*domain.StaffMember, error)
+	CreateOrLinkStaffMember(ctx context.Context, in CreateStaffRecordInput) (domain.StaffMember, error)
+	UpdateStaffMember(ctx context.Context, organizationID, userID string, in UpdateStaffRecordInput) (domain.StaffMember, error)
+	SetStaffMembershipStatus(ctx context.Context, organizationID, userID, status string) (domain.StaffMember, error)
+	UpdateUserPasswordHash(ctx context.Context, userID, passwordHash string, mustChange bool) error
+}
+
+// AuditLogRepository persists and queries platform control-plane audit logs.
+type AuditLogRepository interface {
+	Record(ctx context.Context, entry domain.PlatformAuditLog) error
+	ListByOrganization(ctx context.Context, organizationID string, limit int) ([]domain.PlatformAuditLog, error)
+}
+
 // UserMembership represents a user's active membership in an organization.
 type UserMembership struct {
 	OrganizationID string
@@ -99,6 +149,12 @@ type OwnerProvisioner interface {
 	EnsureOwnerMembership(ctx context.Context, orgID, email, fullName, phone string) (userID string, err error)
 }
 
+// OwnerPasswordProvisioner is an optional extension of OwnerProvisioner that also hashes
+// and persists an initial owner password when supplied during Super Admin onboarding.
+type OwnerPasswordProvisioner interface {
+	EnsureOwnerMembershipWithPassword(ctx context.Context, orgID, email, fullName, phone, rawPassword string) (userID string, err error)
+}
+
 // OnboardInput holds Super Admin inputs for onboarding and provisioning a new tenant organization.
 type OnboardInput struct {
 	BusinessName        string
@@ -112,6 +168,7 @@ type OnboardInput struct {
 	OwnerEmail          string
 	OwnerFullName       string
 	OwnerPhone          string
+	OwnerPassword       string
 	PrimaryColor        string
 	SecondaryColor      string
 	AccentColor         string
@@ -158,8 +215,13 @@ type Service struct {
 	provisioner     TenantProvisioningPort
 	entitlements    EntitlementsReader
 	subCreator      SubscriptionCreator
+	subReader       ActiveSubscriptionReader
 	memberships     MembershipDirectory
 	ownerProv       OwnerProvisioner
+	sessionRevoker  SessionRevoker
+	staffDir        StaffDirectory
+	auditRepo       AuditLogRepository
+	hasher          PasswordHasher
 	schemaGenerator func() (string, error)
 	now             func() time.Time
 }
@@ -182,6 +244,43 @@ func WithSubscriptionService(sub *subapp.Service) Option {
 		if sub != nil {
 			s.entitlements = sub
 			s.subCreator = sub
+			s.subReader = sub
+		}
+	}
+}
+
+// WithSessionRevoker wires a SessionRevoker for org suspension, staff deactivation, and password resets.
+func WithSessionRevoker(r SessionRevoker) Option {
+	return func(s *Service) {
+		if r != nil {
+			s.sessionRevoker = r
+		}
+	}
+}
+
+// WithStaffDirectory wires a StaffDirectory for organization staff management and owner password reset.
+func WithStaffDirectory(d StaffDirectory) Option {
+	return func(s *Service) {
+		if d != nil {
+			s.staffDir = d
+		}
+	}
+}
+
+// WithAuditLogRepository wires a platform audit log repository.
+func WithAuditLogRepository(r AuditLogRepository) Option {
+	return func(s *Service) {
+		if r != nil {
+			s.auditRepo = r
+		}
+	}
+}
+
+// WithPasswordHasher wires an Argon2id password hasher for staff creation and owner password resets.
+func WithPasswordHasher(h PasswordHasher) Option {
+	return func(s *Service) {
+		if h != nil {
+			s.hasher = h
 		}
 	}
 }
@@ -239,6 +338,7 @@ func NewService(repo OrganizationRepository, opts ...Option) *Service {
 	svc := &Service{
 		repo:            repo,
 		provisioner:     InMemoryProvisioner{TargetVersion: 1},
+		auditRepo:       NewInMemoryAuditLogRepository(),
 		schemaGenerator: generateImmutableSchemaName,
 		now:             func() time.Time { return time.Now().UTC() },
 	}
@@ -377,7 +477,19 @@ func (s *Service) OnboardOrganization(ctx context.Context, in OnboardInput) (Pla
 
 	// Assign owner membership if wired.
 	if s.ownerProv != nil {
-		ownerUserID, err := s.ownerProv.EnsureOwnerMembership(ctx, org.ID, ownerEmail, strings.TrimSpace(in.OwnerFullName), strings.TrimSpace(in.OwnerPhone))
+		var (
+			ownerUserID string
+			err         error
+		)
+		if pwProv, ok := s.ownerProv.(OwnerPasswordProvisioner); ok && strings.TrimSpace(in.OwnerPassword) != "" {
+			ownerUserID, err = pwProv.EnsureOwnerMembershipWithPassword(
+				ctx, org.ID, ownerEmail, strings.TrimSpace(in.OwnerFullName), strings.TrimSpace(in.OwnerPhone), in.OwnerPassword,
+			)
+		} else {
+			ownerUserID, err = s.ownerProv.EnsureOwnerMembership(
+				ctx, org.ID, ownerEmail, strings.TrimSpace(in.OwnerFullName), strings.TrimSpace(in.OwnerPhone),
+			)
+		}
 		if err != nil {
 			return PlatformOrganizationItem{}, err
 		}

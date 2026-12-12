@@ -38,3 +38,16 @@ sequenceDiagram
 - **Shop Web & Super Admin**: Store refresh/access tokens in `HttpOnly`, `Secure`, `SameSite=Lax` cookies via same-origin proxy where practical. Require double-submit/synchronizer **CSRF token** on all cookie-authenticated state-changing requests (`POST`, `PUT`, `PATCH`, `DELETE`).
 - **Flutter Mobile**: Store access + refresh tokens exclusively in `flutter_secure_storage` (iOS Keychain / Android EncryptedSharedPreferences). Never store tokens in `shared_preferences`.
 - **Sensitive Account Changes**: Password resets, password changes, role demotions, and user deactivation immediately revoke active sessions.
+
+## 4. Phase C Authentication, Mandatory Password Change & Account Recovery (`19A`)
+
+- **Shared `PasswordInput`**: Centralized show/hide toggle across `Tevvit HQ`, `Tevvit Business`, `Tevvit Workspace` (`@tevvit/ui`), and `tevvit-mobile` (`LoginPage`, `SetNewPasswordPage`, forgot/reset dialogs, staff & org onboarding).
+- **Backend-Enforced Temporary Password Lock (`must_change_password`)**:
+  - Issued whenever Tevvit HQ creates an organization owner or resets an owner password (`POST /api/v1/platform/organizations`, `POST .../reset-owner-password`), or when Business Admin creates/resets a staff temporary password (`POST /api/v1/organization/staff`, `POST .../reset-password`).
+  - `RequirePasswordChanged` middleware rejects protected business and platform endpoints with HTTP `403 PASSWORD_CHANGE_REQUIRED` across page reloads, multi-tab sessions, direct API calls, and token refreshes until `POST /api/v1/auth/change-password` succeeds (`platform.users.must_change_password` cleared and active sessions revoked/rotated).
+  - Web apps render a non-dismissible `SetNewPasswordCard` inside session gates; Flutter `AppRouter` locks to `/set-new-password` (`SetNewPasswordPage`).
+- **Self-Service & Admin-Assisted Account Recovery**:
+  - `GET /api/v1/auth/recovery-config` informs clients whether automated `email` reset delivery is configured or whether `admin_assisted` recovery applies.
+  - `POST /api/v1/auth/forgot-password` issues an opaque token (SHA-256 hashed in `platform.password_reset_tokens`, 15-minute TTL, email enumeration safe `200`).
+  - `POST /api/v1/auth/reset-password` consumes the reset token, enforces password policy, clears `must_change_password`, and revokes active session families.
+  - **Platform Admin CLI Recovery**: `cmd/platform-recover` provides out-of-band PostgreSQL-backed password reset and session revocation for locked-out platform administrators.

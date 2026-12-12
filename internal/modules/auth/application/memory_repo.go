@@ -76,6 +76,73 @@ func (r *InMemoryUserRepository) ListActiveMemberships(_ context.Context, userID
 	return out, nil
 }
 
+// UpdatePassword updates a user's password hash, must_change_password flag, and password_changed_at timestamp.
+func (r *InMemoryUserRepository) UpdatePassword(_ context.Context, userID, passwordHash string, mustChange bool, changedAt time.Time) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	u, ok := r.usersByID[userID]
+	if !ok {
+		return domain.ErrInvalidToken
+	}
+	ts := changedAt.UTC()
+	u.PasswordHash = passwordHash
+	u.MustChangePassword = mustChange
+	u.PasswordChangedAt = &ts
+	u.UpdatedAt = ts
+	r.usersByID[userID] = u
+	return nil
+}
+
+// UpdateFullName updates a user's full name in-memory.
+func (r *InMemoryUserRepository) UpdateFullName(_ context.Context, userID, fullName string, updatedAt time.Time) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	u, ok := r.usersByID[userID]
+	if !ok {
+		return domain.ErrInvalidToken
+	}
+	u.FullName = strings.TrimSpace(fullName)
+	u.UpdatedAt = updatedAt.UTC()
+	r.usersByID[userID] = u
+	return nil
+}
+
+// ListMembershipsByOrganization returns all memberships (active or inactive) for orgID alongside their User.
+func (r *InMemoryUserRepository) ListMembershipsByOrganization(_ context.Context, orgID string) ([]domain.Membership, map[string]domain.User) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	mems := make([]domain.Membership, 0)
+	users := make(map[string]domain.User)
+	for uid, list := range r.memberships {
+		for _, m := range list {
+			if m.OrganizationID == orgID {
+				mems = append(mems, m)
+				if u, ok := r.usersByID[uid]; ok {
+					users[uid] = u
+				}
+			}
+		}
+	}
+	return mems, users
+}
+
+// UpsertMembership inserts or updates a membership for (userID, orgID).
+func (r *InMemoryUserRepository) UpsertMembership(m domain.Membership) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	list := r.memberships[m.UserID]
+	for i := range list {
+		if list[i].OrganizationID == m.OrganizationID {
+			list[i].RoleKey = m.RoleKey
+			list[i].Status = m.Status
+			list[i].UpdatedAt = m.UpdatedAt
+			r.memberships[m.UserID] = list
+			return
+		}
+	}
+	r.memberships[m.UserID] = append(list, m)
+}
+
 // InMemorySessionRepository is a thread-safe SessionRepository supporting atomic rotation and family revocation.
 type InMemorySessionRepository struct {
 	mu       sync.RWMutex
@@ -184,6 +251,45 @@ func (r *InMemorySessionRepository) RevokeAllByUser(_ context.Context, userID st
 	return nil
 }
 
+func (r *InMemorySessionRepository) RevokeOtherByUser(_ context.Context, userID, keepSessionID string, revokedAt time.Time) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for id, s := range r.byID {
+		if s.UserID == userID && s.ID != keepSessionID && s.RevokedAt == nil {
+			ts := revokedAt
+			s.RevokedAt = &ts
+			r.byID[id] = s
+		}
+	}
+	return nil
+}
+
+func (r *InMemorySessionRepository) RevokeByOrganization(_ context.Context, organizationID string, revokedAt time.Time) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for id, s := range r.byID {
+		if s.ActiveOrganizationID == organizationID && s.RevokedAt == nil {
+			ts := revokedAt
+			s.RevokedAt = &ts
+			r.byID[id] = s
+		}
+	}
+	return nil
+}
+
+func (r *InMemorySessionRepository) RevokeByUserAndOrganization(_ context.Context, userID, organizationID string, revokedAt time.Time) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for id, s := range r.byID {
+		if s.UserID == userID && s.ActiveOrganizationID == organizationID && s.RevokedAt == nil {
+			ts := revokedAt
+			s.RevokedAt = &ts
+			r.byID[id] = s
+		}
+	}
+	return nil
+}
+
 func (r *InMemorySessionRepository) revokeFamilyLocked(familyID string, revokedAt time.Time) {
 	for id, s := range r.byID {
 		if s.TokenFamilyID == familyID && s.RevokedAt == nil {
@@ -205,4 +311,56 @@ func cloneSession(s domain.Session) domain.Session {
 		cp.RevokedAt = &t
 	}
 	return cp
+}
+
+// InMemoryPasswordResetTokenRepository is a thread-safe in-memory PasswordResetTokenRepository.
+type InMemoryPasswordResetTokenRepository struct {
+	mu       sync.Mutex
+	byID     map[string]domain.PasswordResetToken
+	idByHash map[string]string
+}
+
+// NewInMemoryPasswordResetTokenRepository constructs an empty InMemoryPasswordResetTokenRepository.
+func NewInMemoryPasswordResetTokenRepository() *InMemoryPasswordResetTokenRepository {
+	return &InMemoryPasswordResetTokenRepository{
+		byID:     make(map[string]domain.PasswordResetToken),
+		idByHash: make(map[string]string),
+	}
+}
+
+func (r *InMemoryPasswordResetTokenRepository) CreateAndSupersede(_ context.Context, token domain.PasswordResetToken, supersededAt time.Time) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	ts := supersededAt.UTC()
+	for id, existing := range r.byID {
+		if existing.UserID == token.UserID && existing.Audience == token.Audience && existing.ConsumedAt == nil && existing.SupersededAt == nil {
+			existing.SupersededAt = &ts
+			r.byID[id] = existing
+		}
+	}
+
+	cp := token
+	r.byID[token.ID] = cp
+	r.idByHash[token.TokenHash] = token.ID
+	return nil
+}
+
+func (r *InMemoryPasswordResetTokenRepository) ConsumeValid(_ context.Context, tokenHash string, audience domain.Audience, now time.Time) (*domain.PasswordResetToken, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	id, ok := r.idByHash[tokenHash]
+	if !ok {
+		return nil, nil
+	}
+	tok, ok := r.byID[id]
+	if !ok || tok.Audience != audience || !tok.IsUsable(now.UTC()) {
+		return nil, nil
+	}
+	ts := now.UTC()
+	tok.ConsumedAt = &ts
+	r.byID[id] = tok
+	cp := tok
+	return &cp, nil
 }

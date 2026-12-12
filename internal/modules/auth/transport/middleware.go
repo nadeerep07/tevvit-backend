@@ -12,10 +12,31 @@ import (
 )
 
 const (
-	RefreshCookieName = "tevvit_refresh"
-	CSRFCookieName    = "tevvit_csrf"
-	CSRFHeaderName    = "X-CSRF-Token"
+	RefreshCookieName         = "tevvit_refresh"
+	CSRFCookieName            = "tevvit_csrf"
+	PlatformRefreshCookieName = "tevvit_platform_refresh"
+	PlatformCSRFCookieName    = "tevvit_platform_csrf"
+	OwnerRefreshCookieName    = "tevvit_owner_refresh"
+	OwnerCSRFCookieName       = "tevvit_owner_csrf"
+	CSRFHeaderName            = "X-CSRF-Token"
+	AppScopeHeaderName        = "X-Tevvit-App"
 )
+
+// ResolveCookieNames returns the audience/app-scoped refresh and CSRF cookie names so
+// shop-web (:3000), owner-admin (:3001), and super-admin (:3002) never overwrite each other's cookies.
+func ResolveCookieNames(r *http.Request, audience domain.Audience) (refreshCookie, csrfCookie string) {
+	app := ""
+	if r != nil {
+		app = strings.ToLower(strings.TrimSpace(r.Header.Get(AppScopeHeaderName)))
+	}
+	if audience == domain.AudiencePlatformAdmin || app == "super-admin" || app == "platform-admin" || app == "platform_admin" {
+		return PlatformRefreshCookieName, PlatformCSRFCookieName
+	}
+	if app == "owner-admin" || app == "owner_admin" {
+		return OwnerRefreshCookieName, OwnerCSRFCookieName
+	}
+	return RefreshCookieName, CSRFCookieName
+}
 
 // TokenVerifier verifies a bearer access JWT and returns the authenticated identity.
 type TokenVerifier interface {
@@ -25,6 +46,43 @@ type TokenVerifier interface {
 // SessionValidator verifies that a session referenced by a JWT has not been revoked.
 type SessionValidator interface {
 	ValidateSession(ctx context.Context, sessionID string) error
+}
+
+// PasswordChangeChecker verifies that the authenticated user has cleared any mandatory password change.
+type PasswordChangeChecker interface {
+	CheckPasswordChanged(ctx context.Context, userID string) error
+}
+
+// RequirePasswordChanged blocks access to business & admin routes with 403 PASSWORD_CHANGE_REQUIRED
+// when the user still has must_change_password=true in persistence.
+func RequirePasswordChanged(checker PasswordChangeChecker) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if checker == nil {
+				next.ServeHTTP(w, r)
+				return
+			}
+			id, ok := IdentityFromContext(r.Context())
+			if !ok {
+				writeError(w, r, http.StatusUnauthorized, "UNAUTHORIZED", "Authentication required.")
+				return
+			}
+			if err := checker.CheckPasswordChanged(r.Context(), id.UserID); err != nil {
+				switch {
+				case errors.Is(err, domain.ErrPasswordChangeRequired):
+					writeError(w, r, http.StatusForbidden, "PASSWORD_CHANGE_REQUIRED", "You must change your temporary password before continuing.")
+				case errors.Is(err, domain.ErrAccountInactive):
+					writeError(w, r, http.StatusForbidden, "ACCOUNT_INACTIVE", "Account is inactive.")
+				case errors.Is(err, domain.ErrInvalidToken):
+					writeError(w, r, http.StatusUnauthorized, "INVALID_TOKEN", "Authentication token is invalid.")
+				default:
+					writeError(w, r, http.StatusInternalServerError, "INTERNAL_ERROR", "Unable to verify password status.")
+				}
+				return
+			}
+			next.ServeHTTP(w, r)
+		})
+	}
 }
 
 // Authenticate verifies Authorization: Bearer <jwt> (and optional server-side session liveness)
@@ -125,12 +183,20 @@ func RequireCSRF() func(http.Handler) http.Handler {
 }
 
 func validateDoubleSubmitCSRF(r *http.Request) bool {
-	csrfCookie, err := r.Cookie(CSRFCookieName)
-	if err != nil || strings.TrimSpace(csrfCookie.Value) == "" {
-		return false
-	}
+	_, scopedCSRFCookie := ResolveCookieNames(r, "")
+	return validateDoubleSubmitCSRFForCookie(r, scopedCSRFCookie)
+}
+
+func validateDoubleSubmitCSRFForCookie(r *http.Request, cookieName string) bool {
 	headerVal := strings.TrimSpace(r.Header.Get(CSRFHeaderName))
 	if headerVal == "" {
+		return false
+	}
+	csrfCookie, err := r.Cookie(cookieName)
+	if (err != nil || strings.TrimSpace(csrfCookie.Value) == "") && cookieName != CSRFCookieName {
+		csrfCookie, err = r.Cookie(CSRFCookieName)
+	}
+	if err != nil || strings.TrimSpace(csrfCookie.Value) == "" {
 		return false
 	}
 	return subtle.ConstantTimeCompare([]byte(csrfCookie.Value), []byte(headerVal)) == 1

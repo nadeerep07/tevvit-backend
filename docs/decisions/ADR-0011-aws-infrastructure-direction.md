@@ -2,7 +2,7 @@
 
 - **Decision ID**: ADR-0011
 - **Date**: 2026-12-10
-- **Status**: **Proposed** *(Pending founder approval of AWS region and RDS vs. self-hosted PostgreSQL cost trade-off)*
+- **Status**: **Proposed — Partially Superseded by [ADR-0020](ADR-0020-cloudinary-media-storage-adapter.md) for Media Storage** *(Pending founder approval of AWS region and RDS vs. self-hosted PostgreSQL cost trade-off; initial media storage uses provider-independent `MediaStorage` with Cloudinary per ADR-0020 rather than S3-only)*
 
 ## Context
 Tevvit is launching commercially with its first UAE customer and requires production-grade reliability, private object storage, automated backups, and strict cost discipline.
