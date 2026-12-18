@@ -116,6 +116,9 @@ func TestService_LoginSuccessAndFailures(t *testing.T) {
 	if adminRes.Identity.Role != domain.RolePlatformAdmin || adminRes.Identity.ActiveOrganizationID != "" {
 		t.Fatalf("unexpected platform admin identity: %+v", adminRes.Identity)
 	}
+	if adminRes.ExpiresInSeconds != 300 {
+		t.Fatalf("HQ access token lifetime = %d seconds, want 300", adminRes.ExpiresInSeconds)
+	}
 }
 
 func TestService_RefreshRotationAndReuseDetectionRevokesFamily(t *testing.T) {
@@ -169,6 +172,50 @@ func TestService_RefreshRotationAndReuseDetectionRevokesFamily(t *testing.T) {
 	}
 }
 
+func TestService_ConcurrentRefreshCannotKeepReplayedFamilyAlive(t *testing.T) {
+	now := time.Date(2026, 12, 11, 10, 0, 0, 0, time.UTC)
+	svc, users, _, hasher, _ := newTestAuthService(t, &now)
+	seedTestUser(t, users, hasher, "u-concurrent", "concurrent@shop.test", "StrongPass!123", true, false, "org-1", domain.RoleTechnician)
+	login, err := svc.Login(context.Background(), LoginInput{Email: "concurrent@shop.test", Password: "StrongPass!123"})
+	if err != nil {
+		t.Fatalf("Login(): %v", err)
+	}
+
+	start := make(chan struct{})
+	type refreshOutcome struct {
+		result AuthResult
+		err    error
+	}
+	results := make(chan refreshOutcome, 2)
+	for range 2 {
+		go func() {
+			<-start
+			result, refreshErr := svc.Refresh(context.Background(), login.RefreshToken)
+			results <- refreshOutcome{result: result, err: refreshErr}
+		}()
+	}
+	close(start)
+
+	var successful []AuthResult
+	var reused int
+	for range 2 {
+		outcome := <-results
+		if outcome.err == nil {
+			successful = append(successful, outcome.result)
+		} else if errors.Is(outcome.err, domain.ErrRefreshTokenReused) {
+			reused++
+		} else {
+			t.Fatalf("concurrent refresh error = %v, want success or reuse detection", outcome.err)
+		}
+	}
+	if reused != 1 || len(successful) != 1 {
+		t.Fatalf("concurrent refresh results: successes=%d reused=%d, want 1 each", len(successful), reused)
+	}
+	if err := svc.ValidateSession(context.Background(), successful[0].Identity.SessionID); err == nil {
+		t.Fatal("winning response's session must be revoked after the sibling replay is detected")
+	}
+}
+
 func TestService_RefreshExpired(t *testing.T) {
 	now := time.Date(2026, 12, 11, 10, 0, 0, 0, time.UTC)
 	svc, users, _, hasher, _ := newTestAuthService(t, &now)
@@ -183,11 +230,86 @@ func TestService_RefreshExpired(t *testing.T) {
 		t.Fatalf("Login() error = %v", err)
 	}
 
-	// Advance past 7-day refresh TTL
+	// The original session absolute deadline prevents an 8-day refresh.
 	now = now.Add(8 * 24 * time.Hour)
 	_, err = svc.Refresh(ctx, loginRes.RefreshToken)
-	if !errors.Is(err, domain.ErrTokenExpired) {
-		t.Fatalf("expired Refresh() err = %v, want ErrTokenExpired", err)
+	if !errors.Is(err, domain.ErrSessionAbsoluteExpired) {
+		t.Fatalf("expired Refresh() err = %v, want ErrSessionAbsoluteExpired", err)
+	}
+}
+
+func TestService_RefreshPreservesIdleAndAbsoluteDeadlines(t *testing.T) {
+	now := time.Date(2026, 12, 11, 10, 0, 0, 0, time.UTC)
+	svc, users, sessions, hasher, _ := newTestAuthService(t, &now)
+	seedTestUser(t, users, hasher, "u-1", "tech@shop.test", "StrongPass!123", true, false, "org-1", domain.RoleTechnician)
+	ctx := context.Background()
+	login, err := svc.Login(ctx, LoginInput{Email: "tech@shop.test", Password: "StrongPass!123"})
+	if err != nil {
+		t.Fatalf("Login(): %v", err)
+	}
+	initial, err := sessions.FindByID(ctx, login.Identity.SessionID)
+	if err != nil || initial == nil {
+		t.Fatalf("load initial session: session=%+v err=%v", initial, err)
+	}
+	now = now.Add(20 * time.Minute)
+	refreshed, err := svc.Refresh(ctx, login.RefreshToken)
+	if err != nil {
+		t.Fatalf("Refresh() before idle timeout: %v", err)
+	}
+	rotated, err := sessions.FindByID(ctx, refreshed.Identity.SessionID)
+	if err != nil || rotated == nil {
+		t.Fatalf("load rotated session: session=%+v err=%v", rotated, err)
+	}
+	if !rotated.AbsoluteExpiresAt.Equal(initial.AbsoluteExpiresAt) {
+		t.Fatalf("rotation changed absolute deadline: got %s, want %s", rotated.AbsoluteExpiresAt, initial.AbsoluteExpiresAt)
+	}
+	if !rotated.LastActivityAt.Equal(initial.LastActivityAt) {
+		t.Fatalf("refresh changed last activity: got %s, want %s", rotated.LastActivityAt, initial.LastActivityAt)
+	}
+	if !refreshed.IdleExpiresAt.Equal(initial.LastActivityAt.Add(30 * time.Minute)) {
+		t.Fatalf("refresh idle deadline = %s, want original idle deadline %s", refreshed.IdleExpiresAt, initial.LastActivityAt.Add(30*time.Minute))
+	}
+	now = initial.LastActivityAt.Add(30 * time.Minute)
+	if _, err := svc.Refresh(ctx, refreshed.RefreshToken); !errors.Is(err, domain.ErrSessionIdleExpired) {
+		t.Fatalf("refresh after idle timeout = %v, want ErrSessionIdleExpired", err)
+	}
+}
+
+func TestService_QualifyingActivityDoesNotBypassAbsoluteDeadline(t *testing.T) {
+	now := time.Date(2026, 12, 11, 10, 0, 0, 0, time.UTC)
+	svc, users, _, hasher, _ := newTestAuthService(t, &now)
+	seedTestUser(t, users, hasher, "u-1", "tech@shop.test", "StrongPass!123", true, false, "org-1", domain.RoleTechnician)
+	policies := domain.DefaultSessionPolicies()
+	policies[domain.SessionPolicyWorkspace] = domain.SessionPolicy{AccessTokenTTL: time.Minute, IdleTimeout: 2 * time.Minute, AbsoluteTimeout: 5 * time.Minute}
+	svc.WithSessionPolicies(policies)
+	ctx := context.Background()
+	login, err := svc.Login(ctx, LoginInput{Email: "tech@shop.test", Password: "StrongPass!123"})
+	if err != nil {
+		t.Fatalf("Login(): %v", err)
+	}
+	if login.ExpiresInSeconds != 60 {
+		t.Fatalf("workspace access token TTL = %d, want 60", login.ExpiresInSeconds)
+	}
+	deadline := login.SessionExpiresAt
+	refreshToken := login.RefreshToken
+	sessionID := login.Identity.SessionID
+	for minute := 1; minute < 5; minute++ {
+		now = now.Add(time.Minute)
+		if err := svc.ValidateSessionActivity(ctx, sessionID, true); err != nil {
+			t.Fatalf("qualifying activity at minute %d: %v", minute, err)
+		}
+		refreshed, err := svc.Refresh(ctx, refreshToken)
+		if err != nil {
+			t.Fatalf("refresh at minute %d: %v", minute, err)
+		}
+		if !refreshed.SessionExpiresAt.Equal(deadline) {
+			t.Fatalf("refresh at minute %d extended absolute deadline to %s (want %s)", minute, refreshed.SessionExpiresAt, deadline)
+		}
+		refreshToken, sessionID = refreshed.RefreshToken, refreshed.Identity.SessionID
+	}
+	now = deadline
+	if _, err := svc.Refresh(ctx, refreshToken); !errors.Is(err, domain.ErrSessionAbsoluteExpired) {
+		t.Fatalf("refresh at absolute deadline = %v, want ErrSessionAbsoluteExpired", err)
 	}
 }
 

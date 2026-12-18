@@ -233,6 +233,10 @@ type Session struct {
 	ActiveOrganizationID string
 	TokenFamilyID        string
 	RefreshTokenHash     string
+	PolicyKey            SessionPolicyKey
+	AbsoluteExpiresAt    time.Time
+	LastActivityAt       time.Time
+	PolicyIdleTimeout    time.Duration // Resolved from server configuration for atomic rotation checks.
 	RotatedAt            *time.Time
 	RevokedAt            *time.Time
 	ExpiresAt            time.Time
@@ -241,7 +245,33 @@ type Session struct {
 
 // IsActive reports whether the session has not been rotated, revoked, or expired at now.
 func (s Session) IsActive(now time.Time) bool {
-	return s.RotatedAt == nil && s.RevokedAt == nil && now.Before(s.ExpiresAt)
+	absoluteExpiry := s.AbsoluteExpiresAt
+	if absoluteExpiry.IsZero() {
+		absoluteExpiry = s.ExpiresAt
+	}
+	return s.RotatedAt == nil && s.RevokedAt == nil && now.Before(s.ExpiresAt) && now.Before(absoluteExpiry)
+}
+
+// ExpiryError returns the reason an otherwise active session has reached an expiry boundary.
+func (s Session) ExpiryError(now time.Time, policy SessionPolicy) error {
+	if s.RotatedAt != nil || s.RevokedAt != nil {
+		return ErrInvalidToken
+	}
+	absoluteExpiry := s.AbsoluteExpiresAt
+	if absoluteExpiry.IsZero() {
+		absoluteExpiry = s.ExpiresAt
+	}
+	if !now.Before(absoluteExpiry) {
+		return ErrSessionAbsoluteExpired
+	}
+	lastActivity := s.LastActivityAt
+	if lastActivity.IsZero() {
+		lastActivity = s.CreatedAt
+	}
+	if policy.IdleTimeout > 0 && !now.Before(lastActivity.Add(policy.IdleTimeout)) {
+		return ErrSessionIdleExpired
+	}
+	return nil
 }
 
 // PasswordResetToken represents a single-use, server-side hashed password recovery token.
@@ -270,6 +300,7 @@ type Identity struct {
 	ActiveOrganizationID string
 	Role                 RoleKey
 	Permissions          []Permission
+	SessionPolicyKey     SessionPolicyKey
 }
 
 // HasPermission reports whether this authenticated identity holds the given permission.
@@ -286,6 +317,8 @@ var (
 	ErrAccountInactive          = errors.New("account is inactive")
 	ErrInvalidToken             = errors.New("invalid authentication token")
 	ErrTokenExpired             = errors.New("authentication token expired")
+	ErrSessionIdleExpired       = errors.New("session idle timeout expired")
+	ErrSessionAbsoluteExpired   = errors.New("session absolute timeout expired")
 	ErrRefreshTokenReused       = errors.New("refresh token reuse detected; token family revoked")
 	ErrForbidden                = errors.New("forbidden")
 	ErrAudienceMismatch         = errors.New("token audience mismatch")
@@ -296,6 +329,15 @@ var (
 	ErrPasswordChangeRequired   = errors.New("you must change your temporary password before continuing")
 	ErrRecoveryEmailUnavailable = errors.New("email password recovery is unavailable")
 	ErrInvalidResetToken        = errors.New("password reset token is invalid, expired, or already used")
+	ErrMFAChallengeInvalid      = errors.New("two-step sign-in has expired or is invalid; sign in again")
+	ErrMFACodeInvalid           = errors.New("invalid authentication code")
+	ErrMFAAlreadyEnabled        = errors.New("two-step sign-in is already enabled for this account")
+	ErrMFAUnavailable           = errors.New("two-step sign-in is not configured on this server")
+	ErrInvalidInput             = errors.New("invalid input")
+	ErrLastPlatformAdmin        = errors.New("the last active HQ administrator cannot be deactivated")
+	ErrEmailInUse               = errors.New("an account with this email already exists")
+	ErrPlatformAdminNotFound    = errors.New("HQ administrator not found")
+	ErrAdminManagementDisabled  = errors.New("HQ administrator management is not configured")
 )
 
 // ValidatePasswordStrength enforces strong password policy (min 10 chars, upper, lower, digit).

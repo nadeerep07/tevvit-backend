@@ -4,9 +4,10 @@
 Provide an interactive, post-login **Coach Marks & Spotlight Walkthrough** system inside the live workspace for Shop Web/PWA, Shop Owner Admin, Flutter Mobile (Phase 1 priority), and Tevvit Super Admin (post-Phase 1). This is **not** a pre-login onboarding carousel.
 
 ## 2. First-Login & Replay Rules
-- **Startup Order**: Native Splash → Animated Tevvit Splash (`1650ms`) → Version Check → Auth/Session Restore → Org & Permission Load → Dashboard Rendered (never during skeleton loaders) → Product Tour Eligibility Check → Auto-start if eligible.
-- **Zero Friction**: Users can skip immediately (`Skip tour` or `Escape` / back button); skipping never restricts functionality and completed/skipped tours never auto-restart unless explicitly replayed or a new feature tour version becomes eligible.
-- **Help & Support Centre**: Permanent entry offering **Replay Product Tour**, individual feature guides (Work Order, Customers, Payments/Collection, WhatsApp where enabled), and Contact Support.
+- **Startup Order**: Native Splash → Animated Tevvit Splash (`1650ms`) → Version Check → Auth/Session Restore → Org & Permission Load → Dashboard Rendered (never during skeleton loaders) → Product Tour Eligibility Check → show an in-app intro choice card when eligible. Never launch the walkthrough automatically.
+- **First-Login Choice**: The intro card offers **Start tour**, **Mark as done**, and **Maybe later**. Starting opens the walkthrough. Marking done persists `COMPLETED`, so the intro offer does not return. Maybe later dismisses the card for the current session without changing progress; users can decide from Help later.
+- **Zero Friction**: Active walkthroughs can be skipped immediately (`Skip tour` or `Escape` / back button); skipping never restricts functionality and completed/skipped tours never auto-offer unless a new feature tour version becomes eligible. Help always lets users start/replay a tour or mark it done.
+- **Help & Support Centre**: Permanent entry offering **Start/Replay Product Tour**, an explicit **Mark as done** action, individual feature guides (Work Order, Customers, Payments/Collection, WhatsApp where enabled), and Contact Support.
 
 ## 3. Permission- & Entitlement-Driven Filtering
 Tours filter steps dynamically using actual user permissions and organization entitlements (never hardcoded role names alone, and never exposing restricted or disabled features):

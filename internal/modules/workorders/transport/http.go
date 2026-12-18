@@ -101,6 +101,7 @@ type workOrderDTO struct {
 	AgreedAmount         moneyDTO             `json:"agreed_amount"`
 	CustomerID           string               `json:"customer_id"`
 	CustomerName         string               `json:"customer_name,omitempty"`
+	CustomerPhone        string               `json:"customer_phone,omitempty"`
 	CategoryID           string               `json:"category_id"`
 	ItemName             string               `json:"item_name"`
 	AssignedTechnicianID *string              `json:"assigned_technician_id"`
@@ -270,11 +271,13 @@ func (h Handler) ListWorkOrders(w http.ResponseWriter, r *http.Request) {
 
 	items := make([]workOrderDTO, 0, len(res.Items))
 	for _, wo := range res.Items {
-		var custName string
+		dto := toWorkOrderDTO(wo, "")
 		if cust := h.Service.GetCustomerSummary(r.Context(), id.ActiveOrganizationID, wo.CustomerID); cust != nil {
-			custName = cust.FullName
+			dto.CustomerName = cust.FullName
+			// Lets the shop find an order by the customer's number, or its last four digits.
+			dto.CustomerPhone = cust.Phone
 		}
-		items = append(items, toWorkOrderDTO(wo, custName))
+		items = append(items, dto)
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{

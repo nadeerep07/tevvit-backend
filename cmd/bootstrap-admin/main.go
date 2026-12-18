@@ -22,7 +22,9 @@ const (
 )
 
 var (
-	errNonLocalEnv     = errors.New("bootstrap-admin is strictly dev-only and refuses to run unless APP_ENV=local")
+	errNonLocalEnv     = errors.New("bootstrap-admin refuses to run outside APP_ENV=local unless --first-admin is set")
+	errAdminExists     = errors.New("--first-admin refused: an active platform administrator already exists (use platform-recover to reset a password)")
+	errEmailInUse      = errors.New("--first-admin refused: a user with this email already exists")
 	errMissingDatabase = errors.New("DATABASE_URL is required")
 	errInvalidEmail    = errors.New("valid admin email is required (--email or TEVVIT_BOOTSTRAP_ADMIN_EMAIL)")
 	errWeakPassword    = errors.New("admin password must be at least 12 characters (--password or TEVVIT_BOOTSTRAP_ADMIN_PASSWORD)")
@@ -34,10 +36,13 @@ type bootstrapConfig struct {
 	Email       string
 	Password    string
 	FullName    string
+	// FirstAdmin allows any APP_ENV but only creates the very first platform administrator:
+	// it refuses when an active admin exists or the email already belongs to a user.
+	FirstAdmin bool
 }
 
 func validateBootstrapConfig(cfg *bootstrapConfig) error {
-	if strings.TrimSpace(cfg.AppEnv) != "local" {
+	if strings.TrimSpace(cfg.AppEnv) != "local" && !cfg.FirstAdmin {
 		return fmt.Errorf("%w (got APP_ENV=%q)", errNonLocalEnv, cfg.AppEnv)
 	}
 	if strings.TrimSpace(cfg.DatabaseURL) == "" {
@@ -99,6 +104,23 @@ func run(ctx context.Context, cfg bootstrapConfig, logger *slog.Logger) error {
 		return fmt.Errorf("apply platform migrations: %w", err)
 	}
 
+	if cfg.FirstAdmin {
+		var adminExists bool
+		if err := db.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM platform.platform_admins WHERE is_active)`).Scan(&adminExists); err != nil {
+			return fmt.Errorf("check existing platform admins: %w", err)
+		}
+		if adminExists {
+			return errAdminExists
+		}
+		var emailInUse bool
+		if err := db.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM platform.users WHERE lower(email) = $1)`, cfg.Email).Scan(&emailInUse); err != nil {
+			return fmt.Errorf("check existing user email: %w", err)
+		}
+		if emailInUse {
+			return errEmailInUse
+		}
+	}
+
 	pwHash, err := hashAdminPassword(cfg.Password)
 	if err != nil {
 		return fmt.Errorf("hash admin password: %w", err)
@@ -141,7 +163,7 @@ ON CONFLICT (user_id) DO UPDATE SET
 		return fmt.Errorf("upsert platform.platform_admins row: %w", err)
 	}
 
-	logger.Info("bootstrapped local platform super admin user",
+	logger.Info("bootstrapped platform super admin user",
 		"user_id", adminUser.ID,
 		"email", cfg.Email,
 		"full_name", cfg.FullName,
@@ -157,6 +179,7 @@ func main() {
 	emailFlag := flag.String("email", "", "Platform admin email (overrides TEVVIT_BOOTSTRAP_ADMIN_EMAIL)")
 	passwordFlag := flag.String("password", "", "Platform admin password, min 12 chars (overrides TEVVIT_BOOTSTRAP_ADMIN_PASSWORD)")
 	nameFlag := flag.String("name", "", "Platform admin full name (overrides TEVVIT_BOOTSTRAP_ADMIN_NAME)")
+	firstAdminFlag := flag.Bool("first-admin", false, "Allow non-local environments, but only to create the first platform admin (pass the password via TEVVIT_BOOTSTRAP_ADMIN_PASSWORD)")
 	flag.Parse()
 
 	email := strings.TrimSpace(*emailFlag)
@@ -178,6 +201,7 @@ func main() {
 		Email:       email,
 		Password:    password,
 		FullName:    fullName,
+		FirstAdmin:  *firstAdminFlag,
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)

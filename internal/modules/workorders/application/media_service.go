@@ -45,6 +45,8 @@ type MediaAssetRepository interface {
 type MediaStoragePort interface {
 	GenerateSignedUpload(ctx context.Context, organizationID, purpose, assetID, mimeType string, bytesSize int64) (SignedUploadGrant, error)
 	ValidateConfirmMetadata(organizationID, purpose, publicID, mimeType string, bytesSize int64) (normalizedPurpose, normalizedMIME string, err error)
+	// VerifyUpload proves the client really uploaded publicID using the provider's response signature.
+	VerifyUpload(ctx context.Context, publicID string, version int64, signature string) error
 	BuildURLs(ctx context.Context, asset domain.MediaAsset) (thumbnailURL, deliveryURL string, err error)
 	DeleteAsset(ctx context.Context, asset domain.MediaAsset) error
 }
@@ -67,6 +69,9 @@ type ConfirmAttachmentInput struct {
 	MIMEType        string
 	BytesSize       int64
 	UploadedBy      string
+	// Version and Signature are copied from the provider's upload response and verified server-side.
+	Version   int64
+	Signature string
 }
 
 // PresignWorkOrderAttachment validates work-order ownership and upload policy, returning a short-lived signed upload grant.
@@ -142,6 +147,9 @@ func (s *Service) ConfirmWorkOrderAttachment(ctx context.Context, organizationID
 
 	normPurpose, normMIME, err := s.mediaStorage.ValidateConfirmMetadata(orgID, purpose, publicID, in.MIMEType, in.BytesSize)
 	if err != nil {
+		return AttachmentView{}, err
+	}
+	if err := s.mediaStorage.VerifyUpload(ctx, publicID, in.Version, in.Signature); err != nil {
 		return AttachmentView{}, err
 	}
 

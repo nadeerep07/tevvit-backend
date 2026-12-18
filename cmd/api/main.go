@@ -25,6 +25,7 @@ import (
 	"github.com/tevvit/tevvit-backend/internal/platform/httpserver"
 	"github.com/tevvit/tevvit-backend/internal/platform/integrations/email"
 	"github.com/tevvit/tevvit-backend/internal/platform/integrations/media"
+	"github.com/tevvit/tevvit-backend/internal/platform/integrations/whatsapp"
 	"github.com/tevvit/tevvit-backend/internal/platform/postgres"
 	"github.com/tevvit/tevvit-backend/internal/platform/tenant"
 )
@@ -246,6 +247,9 @@ func cloudinaryConfigFromApp(cfg config.Config) media.CloudinaryConfig {
 	if cfg.CloudinarySignatureAlgorithm != "" {
 		c.SignatureAlgorithm = cfg.CloudinarySignatureAlgorithm
 	}
+	if cfg.CloudinaryUploadPreset != "" {
+		c.UploadPreset = cfg.CloudinaryUploadPreset
+	}
 	return c
 }
 
@@ -282,10 +286,16 @@ func main() {
 			_ = db.Close()
 		}()
 
+		waCfg := whatsapp.LoadConfigFromEnv()
+		if err := waCfg.ValidateWebhook(); err != nil {
+			logger.Warn("whatsapp webhook disabled until configured", "error", err)
+		}
+
 		rt, err := postgres.BuildAPIRuntime(db, postgres.RuntimeConfig{
 			JWTSecret:             cfg.JWTSecret,
 			AccessTokenTTL:        cfg.AccessTokenTTL,
 			RefreshTokenTTL:       cfg.RefreshTokenTTL,
+			SessionPolicies:       cfg.SessionPolicies,
 			AuthResetTokenTTL:     cfg.AuthResetTokenTTL,
 			AppPublicWebURL:       cfg.AppPublicWebURL,
 			EmailProvider:         cfg.EmailProvider,
@@ -303,6 +313,21 @@ func main() {
 			AllowEnvAdminFallback: cfg.AppEnv == "local",
 			TrackingBaseURL:       strings.TrimSpace(os.Getenv("TRACKING_BASE_URL")),
 			ApprovalNonceSecret:   strings.TrimSpace(os.Getenv("APPROVAL_NONCE_SECRET")),
+			WhatsAppConfig:        waCfg,
+			MFAEncryptionKey:      cfg.MFAEncryptionKey,
+			RequirePlatformMFA:    cfg.RequirePlatformMFA(),
+			WhatsAppAutoSend: cfg.WhatsAppProvider == "meta" && strings.TrimSpace(waCfg.AccessToken) != "" &&
+				strings.TrimSpace(waCfg.PhoneNumberID) != "",
+			System: httpserver.SystemInfo{
+				Version:          strings.TrimSpace(os.Getenv("TEVVIT_RELEASE")),
+				Environment:      cfg.AppEnv,
+				WhatsAppProvider: cfg.WhatsAppProvider,
+				WhatsAppAutoSend: cfg.WhatsAppProvider == "meta" && strings.TrimSpace(waCfg.AccessToken) != "" &&
+					strings.TrimSpace(waCfg.PhoneNumberID) != "",
+				EmailProvider:   cfg.EmailProvider,
+				StorageProvider: cfg.StorageProvider,
+				StartedAt:       time.Now().UTC(),
+			},
 		}, logger)
 		if err != nil {
 			logger.Error("failed to build postgresql api runtime", "error", err)

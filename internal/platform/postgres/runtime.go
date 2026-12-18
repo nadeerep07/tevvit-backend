@@ -11,7 +11,9 @@ import (
 	"time"
 
 	authapp "github.com/tevvit/tevvit-backend/internal/modules/auth/application"
+	authdomain "github.com/tevvit/tevvit-backend/internal/modules/auth/domain"
 	"github.com/tevvit/tevvit-backend/internal/modules/auth/security"
+	billingapp "github.com/tevvit/tevvit-backend/internal/modules/billing/application"
 	custapp "github.com/tevvit/tevvit-backend/internal/modules/customers/application"
 	custdomain "github.com/tevvit/tevvit-backend/internal/modules/customers/domain"
 	notifapp "github.com/tevvit/tevvit-backend/internal/modules/notifications/application"
@@ -28,6 +30,7 @@ import (
 	"github.com/tevvit/tevvit-backend/internal/platform/httpserver"
 	"github.com/tevvit/tevvit-backend/internal/platform/integrations/email"
 	"github.com/tevvit/tevvit-backend/internal/platform/integrations/media"
+	"github.com/tevvit/tevvit-backend/internal/platform/integrations/whatsapp"
 	"github.com/tevvit/tevvit-backend/internal/platform/tenant"
 )
 
@@ -36,6 +39,7 @@ type RuntimeConfig struct {
 	JWTSecret             string
 	AccessTokenTTL        time.Duration
 	RefreshTokenTTL       time.Duration
+	SessionPolicies       authdomain.SessionPolicies
 	AuthResetTokenTTL     time.Duration
 	AppPublicWebURL       string
 	EmailProvider         string
@@ -53,8 +57,18 @@ type RuntimeConfig struct {
 	AllowEnvAdminFallback bool
 	TrackingBaseURL       string
 	ApprovalNonceSecret   string
-	ProvisionerConfig     tenant.ProvisionerConfig
-	Argon2Params          *security.Argon2Params
+	WhatsAppConfig        whatsapp.Config
+	// MFAEncryptionKey (64 hex chars) enables HQ two-step sign-in; RequirePlatformMFA forces
+	// every HQ admin to use it (staging and production).
+	MFAEncryptionKey   string
+	RequirePlatformMFA bool
+	// WhatsAppAutoSend is true when the worker sends through Meta (provider meta with token and
+	// phone number ID). Until then "automatic" messages wait for staff like "ask first".
+	WhatsAppAutoSend bool
+	// System describes this deployment on the HQ health page.
+	System            httpserver.SystemInfo
+	ProvisionerConfig tenant.ProvisionerConfig
+	Argon2Params      *security.Argon2Params
 }
 
 // Runtime bundles the fully wired PostgreSQL-backed HTTP router and core runtime collaborators.
@@ -65,6 +79,7 @@ type Runtime struct {
 	Subs          *SubscriptionRepo
 	Outbox        *OutboxRepo
 	Notifications *notifapp.Service
+	Billing       *billingapp.Service
 	EmailSender   email.EmailSender
 	MediaStorage  media.MediaStorage
 	Readiness     *ReadinessChecker
@@ -89,6 +104,10 @@ func BuildAPIRuntime(db *sql.DB, cfg RuntimeConfig, logger *slog.Logger) (*Runti
 	refreshTTL := cfg.RefreshTokenTTL
 	if refreshTTL <= 0 {
 		refreshTTL = 7 * 24 * time.Hour
+	}
+	sessionPolicies := cfg.SessionPolicies
+	if sessionPolicies == nil {
+		sessionPolicies = authdomain.DefaultSessionPolicies()
 	}
 
 	jwtSigner, err := security.NewJWTSigner(cfg.JWTSecret, accessTTL)
@@ -145,6 +164,14 @@ func BuildAPIRuntime(db *sql.DB, cfg RuntimeConfig, logger *slog.Logger) (*Runti
 	if err != nil {
 		return nil, err
 	}
+	billingRepo, err := NewBillingRepo(db)
+	if err != nil {
+		return nil, err
+	}
+	billingSvc, err := billingapp.NewService(billingRepo)
+	if err != nil {
+		return nil, err
+	}
 	auditRepo, err := NewAuditLogRepo(db)
 	if err != nil {
 		return nil, err
@@ -181,10 +208,29 @@ func BuildAPIRuntime(db *sql.DB, cfg RuntimeConfig, logger *slog.Logger) (*Runti
 
 	// Application services wired exclusively to PostgreSQL repositories
 	authSvc := authapp.NewService(userRepo, sessionRepo, hasher, jwtSigner, refreshTTL).
+		WithSessionPolicies(sessionPolicies).
 		WithPasswordResetTokens(resetTokenRepo).
 		WithEmailSender(httpserver.NewAuthEmailAdapter(emailSender)).
 		WithAuthAuditLogger(rtAuthAuditAdapter{audit: auditRepo}).
 		WithResetConfig(cfg.AppPublicWebURL, cfg.AuthResetTokenTTL)
+	if strings.TrimSpace(cfg.MFAEncryptionKey) != "" {
+		mfaCipher, err := security.NewMFACipher(cfg.MFAEncryptionKey)
+		if err != nil {
+			return nil, err
+		}
+		mfaRepo, err := NewMFARepo(db)
+		if err != nil {
+			return nil, err
+		}
+		authSvc.WithPlatformMFA(mfaRepo, mfaCipher, cfg.RequirePlatformMFA)
+	} else if cfg.RequirePlatformMFA {
+		return nil, errors.New("RequirePlatformMFA needs MFA_ENCRYPTION_KEY")
+	}
+	adminRepo, err := NewPlatformAdminRepo(db)
+	if err != nil {
+		return nil, err
+	}
+	authSvc.WithPlatformAdminStore(adminRepo)
 	subSvc := subapp.NewService(subRepo)
 	orgSvc := orgapp.NewService(
 		orgRepo,
@@ -213,6 +259,7 @@ func BuildAPIRuntime(db *sql.DB, cfg RuntimeConfig, logger *slog.Logger) (*Runti
 		woapp.WithEntitlementsChecker(rtWorkOrderEntitlementsAdapter{sub: subSvc}),
 		woapp.WithOrganizationConfigReader(rtOrgConfigAdapter{org: orgSvc}),
 		woapp.WithCustomerReader(rtCustomerSummaryAdapter{customers: custSvc}),
+		woapp.WithCancelRequestStore(NewCancelRequestRepo(starter, resolver.ResolveSchema)),
 	)
 	paySvc := payapp.NewService(
 		paymentRepo,
@@ -235,6 +282,35 @@ func BuildAPIRuntime(db *sql.DB, cfg RuntimeConfig, logger *slog.Logger) (*Runti
 		trackOpts...,
 	)
 
+	notifSvc.WithMessages(NewMessageRepo(starter, resolver.ResolveSchema), notifapp.MessageDeps{
+		Customer: func(ctx context.Context, orgID, customerID string) (*notifapp.MessageCustomer, error) {
+			c, err := custSvc.GetCustomer(ctx, orgID, customerID)
+			if err != nil {
+				return nil, err
+			}
+			return &notifapp.MessageCustomer{FullName: c.FullName, PhoneE164: c.PhoneE164, WhatsAppConsent: c.WhatsAppConsent}, nil
+		},
+		ShopName: func(ctx context.Context, orgID string) string {
+			if org, err := orgSvc.GetOrganization(ctx, orgID); err == nil {
+				return org.BusinessName
+			}
+			return ""
+		},
+		TrackingLink: func(ctx context.Context, orgID, workOrderID, actorUserID string) (string, error) {
+			link, err := trackSvc.CreateOrRotateTrackingLink(ctx, orgID, workOrderID, actorUserID)
+			return link.TrackURL, err
+		},
+		AutoSendAvailable: cfg.WhatsAppAutoSend,
+		RenderTemplate:    whatsapp.RenderForEvent,
+		TemplatePreviews:  func() any { return whatsapp.PreviewsByKind() },
+		Logger:            logger,
+	})
+	woSvc.SetEventNotifier(httpserver.WorkOrderMessageNotifier{Messages: notifSvc})
+
+	opsRepo, err := NewPlatformOpsRepo(db)
+	if err != nil {
+		return nil, err
+	}
 	router := httpserver.NewRouterWithDeps(httpserver.Dependencies{
 		Logger:              logger,
 		Checker:             readiness,
@@ -245,6 +321,7 @@ func BuildAPIRuntime(db *sql.DB, cfg RuntimeConfig, logger *slog.Logger) (*Runti
 		ProductTourRepo:     tourRepo,
 		OrgService:          orgSvc,
 		SubService:          subSvc,
+		BillingService:      billingSvc,
 		CustomerService:     custSvc,
 		WorkOrderService:    woSvc,
 		PaymentService:      paySvc,
@@ -253,6 +330,19 @@ func BuildAPIRuntime(db *sql.DB, cfg RuntimeConfig, logger *slog.Logger) (*Runti
 		MediaStorage:        mediaStorage,
 		CORSAllowedOrigins:  cfg.CORSAllowedOrigins,
 		TrustedProxies:      cfg.TrustedProxies,
+		PlatformAuditLogs:   auditRepo,
+		PlatformOps:         opsRepo,
+		PlatformAuditWriter: auditRepo,
+		System:              cfg.System,
+		WhatsAppWebhook: whatsapp.WebhookHandler{
+			Config:         cfg.WhatsAppConfig,
+			Deliveries:     outboxRepo,
+			Replies:        rtWhatsAppReplyAdapter{wo: woSvc},
+			CancelRequests: rtWhatsAppReplyAdapter{wo: woSvc},
+			Responder:      whatsAppResponder(cfg, logger),
+			Directory:      NewWhatsAppAnswersRepo(starter),
+			Logger:         logger,
+		},
 	})
 
 	return &Runtime{
@@ -262,6 +352,7 @@ func BuildAPIRuntime(db *sql.DB, cfg RuntimeConfig, logger *slog.Logger) (*Runti
 		Subs:          subRepo,
 		Outbox:        outboxRepo,
 		Notifications: notifSvc,
+		Billing:       billingSvc,
 		EmailSender:   emailSender,
 		MediaStorage:  mediaStorage,
 		Readiness:     readiness,
@@ -599,7 +690,28 @@ func (a rtAuthAuditAdapter) RecordAuthAudit(ctx context.Context, entry authapp.A
 		TargetResourceID:   entry.ResourceID,
 		AfterJSON:          entry.AfterJSON,
 		RequestID:          entry.RequestID,
-		Result:             "SUCCESS",
+		Result:             auditResult(entry.Result),
 		CreatedAt:          time.Now().UTC(),
 	})
+}
+
+func auditResult(r string) string {
+	if r == "FAILURE" {
+		return "FAILURE"
+	}
+	return "SUCCESS"
+}
+
+// whatsAppResponder returns the client used to answer customers, or nil (no answers) when
+// WhatsApp Business sending is not configured.
+func whatsAppResponder(cfg RuntimeConfig, logger *slog.Logger) whatsapp.Responder {
+	if !cfg.WhatsAppAutoSend {
+		return nil
+	}
+	client, err := whatsapp.NewCloudAPIClient(cfg.WhatsAppConfig, nil)
+	if err != nil {
+		logger.Warn("whatsapp answers disabled: outbound configuration incomplete", "error", err)
+		return nil
+	}
+	return client
 }

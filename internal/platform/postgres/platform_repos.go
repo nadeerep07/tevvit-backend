@@ -148,7 +148,8 @@ ON CONFLICT (email) DO UPDATE SET
 	full_name = EXCLUDED.full_name,
 	phone_e164 = EXCLUDED.phone_e164,
 	is_active = EXCLUDED.is_active,
-	mfa_enabled = EXCLUDED.mfa_enabled,
+	-- mfa_enabled is owned by MFARepo (enroll/reset); a stale in-memory copy must never clear it.
+	mfa_enabled = platform.users.mfa_enabled,
 	must_change_password = EXCLUDED.must_change_password,
 	password_changed_at = COALESCE(EXCLUDED.password_changed_at, platform.users.password_changed_at),
 	updated_at = EXCLUDED.updated_at
@@ -178,7 +179,7 @@ RETURNING id::text`,
 		_, adminErr := r.db.ExecContext(ctx, `
 INSERT INTO platform.platform_admins (id, user_id, admin_role, is_active, created_at, updated_at)
 VALUES ($1, $2, 'super_admin', TRUE, NOW(), NOW())
-ON CONFLICT (user_id) DO UPDATE SET is_active = TRUE, updated_at = NOW()`,
+ON CONFLICT (user_id) DO NOTHING`, // never re-activate: deactivation is owned by PlatformAdminRepo
 			adminID,
 			persistedID,
 		)
@@ -853,8 +854,9 @@ func (r *SessionRepo) Create(ctx context.Context, session authdomain.Session) er
 	_, err := r.db.ExecContext(ctx, `
 INSERT INTO platform.sessions (
 	id, user_id, audience, active_organization_id, token_family_id,
-	refresh_token_hash, rotated_at, revoked_at, expires_at, created_at
-) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
+	refresh_token_hash, rotated_at, revoked_at, expires_at, created_at,
+	policy_key, absolute_expires_at, last_activity_at
+) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)`,
 		session.ID,
 		session.UserID,
 		string(session.Audience),
@@ -865,6 +867,9 @@ INSERT INTO platform.sessions (
 		platformNullTime(session.RevokedAt),
 		session.ExpiresAt.UTC(),
 		session.CreatedAt.UTC(),
+		string(session.PolicyKey),
+		session.AbsoluteExpiresAt.UTC(),
+		session.LastActivityAt.UTC(),
 	)
 	if err != nil {
 		return fmt.Errorf("create session: %w", err)
@@ -880,7 +885,8 @@ func (r *SessionRepo) FindByID(ctx context.Context, sessionID string) (*authdoma
 	}
 	row := r.db.QueryRowContext(ctx, `
 SELECT id, user_id, audience, active_organization_id, token_family_id,
-       refresh_token_hash, rotated_at, revoked_at, expires_at, created_at
+       refresh_token_hash, rotated_at, revoked_at, expires_at, created_at,
+       policy_key, absolute_expires_at, last_activity_at
 FROM platform.sessions
 WHERE id = $1`,
 		sid,
@@ -896,7 +902,8 @@ func (r *SessionRepo) FindByRefreshTokenHash(ctx context.Context, hash string) (
 	}
 	row := r.db.QueryRowContext(ctx, `
 SELECT id, user_id, audience, active_organization_id, token_family_id,
-       refresh_token_hash, rotated_at, revoked_at, expires_at, created_at
+       refresh_token_hash, rotated_at, revoked_at, expires_at, created_at,
+       policy_key, absolute_expires_at, last_activity_at
 FROM platform.sessions
 WHERE refresh_token_hash = $1`,
 		h,
@@ -921,17 +928,21 @@ func (r *SessionRepo) Rotate(ctx context.Context, oldSessionID string, rotatedAt
 	}()
 
 	var (
-		familyID     string
-		oldRotatedAt sql.NullTime
-		oldRevokedAt sql.NullTime
+		familyID      string
+		policyKey     string
+		absoluteAt    time.Time
+		lastActivity  time.Time
+		refreshExpiry time.Time
+		oldRotatedAt  sql.NullTime
+		oldRevokedAt  sql.NullTime
 	)
 	err = tx.QueryRowContext(ctx, `
-SELECT token_family_id, rotated_at, revoked_at
+SELECT token_family_id, rotated_at, revoked_at, policy_key, absolute_expires_at, last_activity_at, expires_at
 FROM platform.sessions
 WHERE id = $1
 FOR UPDATE`,
 		oldSessionID,
-	).Scan(&familyID, &oldRotatedAt, &oldRevokedAt)
+	).Scan(&familyID, &oldRotatedAt, &oldRevokedAt, &policyKey, &absoluteAt, &lastActivity, &refreshExpiry)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return authdomain.ErrInvalidToken
@@ -956,6 +967,21 @@ WHERE token_family_id = $2`,
 		committed = true
 		return authdomain.ErrRefreshTokenReused
 	}
+	if !newSession.AbsoluteExpiresAt.Equal(absoluteAt.UTC()) || newSession.PolicyKey != authdomain.SessionPolicyKey(policyKey) || newSession.TokenFamilyID != familyID {
+		return errors.New("rotated session must preserve family deadline and policy")
+	}
+	// A concurrent qualifying request may have advanced activity after the refresh
+	// service loaded the row. Preserve the database's newer timestamp.
+	newSession.LastActivityAt = lastActivity.UTC()
+	if !ts.Before(absoluteAt.UTC()) {
+		return authdomain.ErrSessionAbsoluteExpired
+	}
+	if !ts.Before(refreshExpiry.UTC()) {
+		return authdomain.ErrTokenExpired
+	}
+	if newSession.PolicyIdleTimeout > 0 && !ts.Before(lastActivity.UTC().Add(newSession.PolicyIdleTimeout)) {
+		return authdomain.ErrSessionIdleExpired
+	}
 
 	if _, err := tx.ExecContext(ctx, `
 UPDATE platform.sessions
@@ -970,8 +996,9 @@ WHERE id = $2`,
 	if _, err := tx.ExecContext(ctx, `
 INSERT INTO platform.sessions (
 	id, user_id, audience, active_organization_id, token_family_id,
-	refresh_token_hash, rotated_at, revoked_at, expires_at, created_at
-) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
+	refresh_token_hash, rotated_at, revoked_at, expires_at, created_at,
+	policy_key, absolute_expires_at, last_activity_at
+) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)`,
 		newSession.ID,
 		newSession.UserID,
 		string(newSession.Audience),
@@ -982,6 +1009,9 @@ INSERT INTO platform.sessions (
 		platformNullTime(newSession.RevokedAt),
 		newSession.ExpiresAt.UTC(),
 		newSession.CreatedAt.UTC(),
+		string(newSession.PolicyKey),
+		newSession.AbsoluteExpiresAt.UTC(),
+		newSession.LastActivityAt.UTC(),
 	); err != nil {
 		return fmt.Errorf("insert rotated session: %w", err)
 	}
@@ -991,6 +1021,32 @@ INSERT INTO platform.sessions (
 	}
 	committed = true
 	return nil
+}
+
+// TouchActivity updates server-observed activity only if the current session is
+// still active and was inside the idle window at the time of this request.
+func (r *SessionRepo) TouchActivity(ctx context.Context, sessionID string, now time.Time, idleTimeout time.Duration) (bool, error) {
+	result, err := r.db.ExecContext(ctx, `
+UPDATE platform.sessions
+SET last_activity_at = GREATEST(last_activity_at, $2::timestamptz)
+WHERE id = $1
+  AND rotated_at IS NULL
+  AND revoked_at IS NULL
+  AND expires_at > $2::timestamptz
+  AND absolute_expires_at > $2::timestamptz
+  AND last_activity_at > $2::timestamptz - ($3::double precision * INTERVAL '1 second')`,
+		sessionID,
+		now.UTC(),
+		idleTimeout.Seconds(),
+	)
+	if err != nil {
+		return false, fmt.Errorf("touch session activity: %w", err)
+	}
+	rows, err := result.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("read session activity update result: %w", err)
+	}
+	return rows == 1, nil
 }
 
 // RevokeByID revokes a single session by ID.
@@ -1093,6 +1149,7 @@ func scanSession(row *sql.Row) (*authdomain.Session, error) {
 		activeOrg sql.NullString
 		rotatedAt sql.NullTime
 		revokedAt sql.NullTime
+		policyKey string
 	)
 	err := row.Scan(
 		&s.ID,
@@ -1105,6 +1162,9 @@ func scanSession(row *sql.Row) (*authdomain.Session, error) {
 		&revokedAt,
 		&s.ExpiresAt,
 		&s.CreatedAt,
+		&policyKey,
+		&s.AbsoluteExpiresAt,
+		&s.LastActivityAt,
 	)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
@@ -1113,6 +1173,7 @@ func scanSession(row *sql.Row) (*authdomain.Session, error) {
 		return nil, fmt.Errorf("scan session: %w", err)
 	}
 	s.Audience = authdomain.Audience(audience)
+	s.PolicyKey = authdomain.SessionPolicyKey(policyKey)
 	if activeOrg.Valid {
 		s.ActiveOrganizationID = activeOrg.String
 	}
@@ -1648,6 +1709,84 @@ LIMIT $2`,
 		}
 		return nil, fmt.Errorf("list platform audit logs: %w", err)
 	}
+	return scanPlatformAuditLogs(rows)
+}
+
+// ListGlobal returns platform audit logs across every organization, newest first.
+func (r *AuditLogRepo) ListGlobal(ctx context.Context, f orgdomain.AuditLogFilter) ([]orgdomain.PlatformAuditLog, error) {
+	if f.Limit <= 0 || f.Limit > 200 {
+		f.Limit = 50
+	}
+	where := []string{"TRUE"}
+	args := []any{}
+	add := func(cond string, v any) {
+		args = append(args, v)
+		where = append(where, strings.ReplaceAll(cond, "?", fmt.Sprintf("$%d", len(args))))
+	}
+	if v := strings.TrimSpace(f.Action); v != "" {
+		add("a.action = ?", v)
+	}
+	if v := strings.TrimSpace(f.ActorEmail); v != "" {
+		add(`COALESCE(a.actor_email, u.email) ILIKE ? ESCAPE '\'`, "%"+escapeLike(strings.ToLower(v))+"%")
+	}
+	if v := strings.TrimSpace(f.OrganizationID); v != "" {
+		add("a.target_organization_id = ?::uuid", v)
+	}
+	if v := strings.TrimSpace(f.ResourceID); v != "" {
+		add("a.target_resource_id = ?", v)
+	}
+	if v := strings.TrimSpace(f.Result); v != "" {
+		add("a.result = ?", v)
+	}
+	if !f.From.IsZero() {
+		add("a.created_at >= ?", f.From.UTC())
+	}
+	if !f.To.IsZero() {
+		add("a.created_at < ?", f.To.UTC())
+	}
+	if !f.BeforeCreatedAt.IsZero() && f.BeforeID != "" {
+		args = append(args, f.BeforeCreatedAt.UTC(), f.BeforeID)
+		where = append(where, fmt.Sprintf("(a.created_at, a.id) < ($%d, $%d::uuid)", len(args)-1, len(args)))
+	}
+	args = append(args, f.Limit)
+	rows, err := r.db.QueryContext(ctx, `
+SELECT a.id::text, a.actor_user_id::text, COALESCE(a.actor_email, u.email), a.actor_audience, a.action,
+       a.target_organization_id::text, a.target_resource_type, a.target_resource_id,
+       a.reason, a.before_json, a.after_json, a.request_id, a.result, a.created_at
+FROM platform.audit_logs a
+LEFT JOIN platform.users u ON u.id = a.actor_user_id
+WHERE `+strings.Join(where, " AND ")+`
+ORDER BY a.created_at DESC, a.id DESC
+LIMIT $`+fmt.Sprint(len(args)), args...)
+	if err != nil {
+		return nil, fmt.Errorf("list global audit logs: %w", err)
+	}
+	return scanPlatformAuditLogs(rows)
+}
+
+// ListActions returns the distinct audit actions recorded so far (for filter menus).
+func (r *AuditLogRepo) ListActions(ctx context.Context) ([]string, error) {
+	rows, err := r.db.QueryContext(ctx, `SELECT DISTINCT action FROM platform.audit_logs ORDER BY action LIMIT 500`)
+	if err != nil {
+		return nil, fmt.Errorf("list audit actions: %w", err)
+	}
+	defer rows.Close()
+	out := []string{}
+	for rows.Next() {
+		var a string
+		if err := rows.Scan(&a); err != nil {
+			return nil, err
+		}
+		out = append(out, a)
+	}
+	return out, rows.Err()
+}
+
+func escapeLike(s string) string {
+	return strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(s)
+}
+
+func scanPlatformAuditLogs(rows *sql.Rows) ([]orgdomain.PlatformAuditLog, error) {
 	defer rows.Close()
 
 	out := make([]orgdomain.PlatformAuditLog, 0)
@@ -1795,24 +1934,59 @@ func NewSubscriptionRepo(db *sql.DB) (*SubscriptionRepo, error) {
 	return &SubscriptionRepo{db: db}, nil
 }
 
-// Create inserts a new versioned subscription agreement snapshot into platform.subscription_agreements.
-func (r *SubscriptionRepo) Create(ctx context.Context, agreement subdomain.SubscriptionAgreement) error {
+// Create inserts an immutable agreement snapshot with a database-assigned version.
+// The organization row lock serializes concurrent agreement creation.
+func (r *SubscriptionRepo) Create(ctx context.Context, agreement subdomain.SubscriptionAgreement) (subdomain.SubscriptionAgreement, error) {
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return subdomain.SubscriptionAgreement{}, fmt.Errorf("begin subscription agreement transaction: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	if agreement.IdempotencyKey != "" {
+		if existing, err := scanSubscriptionAgreement(tx.QueryRowContext(ctx, subscriptionAgreementSelect+` WHERE idempotency_key = $1`, agreement.IdempotencyKey)); err == nil {
+			return existing, nil
+		} else if !errors.Is(err, sql.ErrNoRows) {
+			return subdomain.SubscriptionAgreement{}, fmt.Errorf("check agreement idempotency: %w", err)
+		}
+	}
+	var lockedOrg string
+	if err := tx.QueryRowContext(ctx, `SELECT id::text FROM platform.organizations WHERE id = $1 FOR UPDATE`, agreement.OrganizationID).Scan(&lockedOrg); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return subdomain.SubscriptionAgreement{}, orgdomain.ErrOrganizationNotFound
+		}
+		return subdomain.SubscriptionAgreement{}, fmt.Errorf("lock subscription organization: %w", err)
+	}
+	if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(version), 0) + 1 FROM platform.subscription_agreements WHERE organization_id = $1`, agreement.OrganizationID).Scan(&agreement.Version); err != nil {
+		return subdomain.SubscriptionAgreement{}, fmt.Errorf("assign agreement version: %w", err)
+	}
+	if agreement.Version < 1 {
+		return subdomain.SubscriptionAgreement{}, fmt.Errorf("invalid agreement version")
+	}
 	var periodEnd sql.NullTime
 	if !agreement.CurrentPeriodEnd.IsZero() {
 		periodEnd = sql.NullTime{Time: agreement.CurrentPeriodEnd.UTC(), Valid: true}
 	}
 
-	_, err := r.db.ExecContext(ctx, `
+	featureFlags, err := json.Marshal(agreement.FeatureFlags)
+	if err != nil {
+		return subdomain.SubscriptionAgreement{}, fmt.Errorf("encode subscription feature flags: %w", err)
+	}
+	enabledModules, err := json.Marshal(agreement.EnabledModules)
+	if err != nil {
+		return subdomain.SubscriptionAgreement{}, fmt.Errorf("encode subscription modules: %w", err)
+	}
+	_, err = tx.ExecContext(ctx, `
 INSERT INTO platform.subscription_agreements (
 	id, organization_id, version, status,
 	recurring_price_minor, setup_fee_minor, currency_code, billing_interval,
 	max_staff_users, max_branches, max_storage_mb, max_whatsapp_messages_monthly,
-	effective_from, current_period_end, internal_notes, created_at
+	effective_from, current_period_end, internal_notes, plan_name, enabled_modules,
+	feature_flags, grace_period_days, custom_terms, created_by, idempotency_key, created_at
 ) VALUES (
 	$1, $2, $3, $4,
 	$5, $6, $7, $8,
 	$9, $10, $11, $12,
-	$13, $14, $15, $16
+	$13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23
 )`,
 		agreement.ID,
 		agreement.OrganizationID,
@@ -1829,13 +2003,41 @@ INSERT INTO platform.subscription_agreements (
 		agreement.EffectiveFrom.UTC(),
 		periodEnd,
 		platformNullIfEmpty(agreement.InternalNotes),
+		agreement.PlanName,
+		// Sent as text: the pool's simple protocol would encode []byte as bytea, which jsonb rejects.
+		string(enabledModules),
+		string(featureFlags),
+		agreement.GracePeriodDays,
+		platformNullIfEmpty(agreement.CustomTerms),
+		platformNullIfEmpty(agreement.CreatedBy),
+		platformNullIfEmpty(agreement.IdempotencyKey),
 		agreement.CreatedAt.UTC(),
 	)
 	if err != nil {
-		return fmt.Errorf("create subscription agreement: %w", err)
+		return subdomain.SubscriptionAgreement{}, fmt.Errorf("create subscription agreement: %w", err)
 	}
-	return nil
+	if agreement.CreatedBy != "" {
+		auditID, idErr := platformNewUUIDv7(time.Now().UTC())
+		if idErr != nil {
+			return subdomain.SubscriptionAgreement{}, idErr
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO platform.audit_logs (id, actor_user_id, actor_audience, action, target_organization_id, target_resource_type, target_resource_id, after_json, result) VALUES ($1, $2, 'platform_admin', 'subscription.agreement.created', $3, 'subscription_agreement', $4, $5::jsonb, 'SUCCESS')`, auditID, agreement.CreatedBy, agreement.OrganizationID, agreement.ID, fmt.Sprintf(`{"version":%d,"currency":"%s","recurring_price_minor":%d}`, agreement.Version, agreement.CurrencyCode, agreement.RecurringPriceMinor)); err != nil {
+			return subdomain.SubscriptionAgreement{}, fmt.Errorf("audit subscription agreement: %w", err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return subdomain.SubscriptionAgreement{}, fmt.Errorf("commit subscription agreement: %w", err)
+	}
+	return agreement, nil
 }
+
+const subscriptionAgreementSelect = `SELECT id, organization_id, version, status,
+       recurring_price_minor, setup_fee_minor, currency_code, billing_interval,
+       max_staff_users, max_branches, max_storage_mb, max_whatsapp_messages_monthly,
+       effective_from, current_period_end, internal_notes, created_at,
+       plan_name, enabled_modules, feature_flags, grace_period_days, custom_terms,
+       COALESCE(created_by::text, ''), COALESCE(idempotency_key, '')
+FROM platform.subscription_agreements`
 
 // GetLatestByOrganization returns the highest-version agreement for an organization, or (nil, nil) if none exists.
 func (r *SubscriptionRepo) GetLatestByOrganization(ctx context.Context, organizationID string) (*subdomain.SubscriptionAgreement, error) {
@@ -1844,12 +2046,7 @@ func (r *SubscriptionRepo) GetLatestByOrganization(ctx context.Context, organiza
 		return nil, nil
 	}
 
-	row := r.db.QueryRowContext(ctx, `
-SELECT id, organization_id, version, status,
-       recurring_price_minor, setup_fee_minor, currency_code, billing_interval,
-       max_staff_users, max_branches, max_storage_mb, max_whatsapp_messages_monthly,
-       effective_from, current_period_end, internal_notes, created_at
-FROM platform.subscription_agreements
+	row := r.db.QueryRowContext(ctx, subscriptionAgreementSelect+`
 WHERE organization_id = $1
 ORDER BY version DESC
 LIMIT 1`,
@@ -1872,12 +2069,7 @@ func (r *SubscriptionRepo) ListByOrganization(ctx context.Context, organizationI
 		return []subdomain.SubscriptionAgreement{}, nil
 	}
 
-	rows, err := r.db.QueryContext(ctx, `
-SELECT id, organization_id, version, status,
-       recurring_price_minor, setup_fee_minor, currency_code, billing_interval,
-       max_staff_users, max_branches, max_storage_mb, max_whatsapp_messages_monthly,
-       effective_from, current_period_end, internal_notes, created_at
-FROM platform.subscription_agreements
+	rows, err := r.db.QueryContext(ctx, subscriptionAgreementSelect+`
 WHERE organization_id = $1
 ORDER BY version DESC`,
 		orgID,
@@ -1903,12 +2095,19 @@ ORDER BY version DESC`,
 
 func scanSubscriptionAgreement(s platformRowScanner) (subdomain.SubscriptionAgreement, error) {
 	var (
-		ag            subdomain.SubscriptionAgreement
-		status        string
-		currencyCode  string
-		interval      string
-		periodEnd     sql.NullTime
-		internalNotes sql.NullString
+		ag             subdomain.SubscriptionAgreement
+		status         string
+		currencyCode   string
+		interval       string
+		periodEnd      sql.NullTime
+		internalNotes  sql.NullString
+		planName       sql.NullString
+		enabledModules []byte
+		featureFlags   []byte
+		graceDays      int
+		customTerms    sql.NullString
+		createdBy      string
+		idempotencyKey string
 	)
 	err := s.Scan(
 		&ag.ID,
@@ -1927,6 +2126,13 @@ func scanSubscriptionAgreement(s platformRowScanner) (subdomain.SubscriptionAgre
 		&periodEnd,
 		&internalNotes,
 		&ag.CreatedAt,
+		&planName,
+		&enabledModules,
+		&featureFlags,
+		&graceDays,
+		&customTerms,
+		&createdBy,
+		&idempotencyKey,
 	)
 	if err != nil {
 		return subdomain.SubscriptionAgreement{}, err
@@ -1934,9 +2140,23 @@ func scanSubscriptionAgreement(s platformRowScanner) (subdomain.SubscriptionAgre
 	ag.Status = subdomain.SubscriptionStatus(status)
 	ag.CurrencyCode = strings.TrimSpace(currencyCode)
 	ag.BillingInterval = subdomain.BillingInterval(interval)
-	ag.PlanName = "Custom Agreement"
-	ag.EnabledModules = []string{}
-	ag.FeatureFlags = map[string]bool{}
+	ag.PlanName = planName.String
+	if len(enabledModules) > 0 {
+		_ = json.Unmarshal(enabledModules, &ag.EnabledModules)
+	}
+	if len(featureFlags) > 0 {
+		_ = json.Unmarshal(featureFlags, &ag.FeatureFlags)
+	}
+	if ag.EnabledModules == nil {
+		ag.EnabledModules = []string{}
+	}
+	if ag.FeatureFlags == nil {
+		ag.FeatureFlags = map[string]bool{}
+	}
+	ag.GracePeriodDays = graceDays
+	ag.CustomTerms = customTerms.String
+	ag.CreatedBy = createdBy
+	ag.IdempotencyKey = idempotencyKey
 	if periodEnd.Valid {
 		ag.CurrentPeriodEnd = periodEnd.Time.UTC()
 	}

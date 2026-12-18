@@ -1,32 +1,65 @@
-# Authoritative Tevvit Production Deployment Orchestration (AWS EC2)
-# Uses independently built, versioned container images from GHCR or AWS ECR.
-# Source repositories are NEVER cloned onto the production EC2 host.
-# Do NOT deploy to production without explicit founder approval.
+# Tevvit production stack for one EC2 t4g.small (2 vCPU Arm, 2 GB RAM + 2 GB swap).
+# Layout on the server: /opt/tevvit/deploy (this file), /opt/tevvit/nginx (Nginx config).
+# Secrets are never stored here: tevvit.service runs load-secrets.sh at boot, which writes
+# /run/tevvit/*.env (tmpfs, root-only) from SSM Parameter Store /tevvit/prod/*.
+# Images are built on a workstation and loaded with `docker load` (see infrastructure/aws/release.sh).
+
+x-backend: &backend
+  image: tevvit/tevvit-backend:${BACKEND_IMAGE_TAG:?set in /opt/tevvit/deploy/.env}
+  env_file:
+    - ${TEVVIT_ENV_DIR:-/run/tevvit}/backend.env
+  environment:
+    TEVVIT_RELEASE: ${BACKEND_IMAGE_TAG}
+  depends_on:
+    postgres:
+      condition: service_healthy
+  logging:
+    driver: json-file
+    options: { max-size: "10m", max-file: "3" }
+
+x-web: &web
+  restart: unless-stopped
+  env_file:
+    - ${TEVVIT_ENV_DIR:-/run/tevvit}/web.env
+  logging:
+    driver: json-file
+    options: { max-size: "10m", max-file: "3" }
 
 services:
-  nginx:
-    image: nginx:1.27-alpine
-    container_name: tevvit-nginx
+  postgres:
+    image: postgres:17-alpine
     restart: unless-stopped
-    ports:
-      - "80:80"
-      - "443:443"
+    env_file:
+      - ${TEVVIT_ENV_DIR:-/run/tevvit}/postgres.env
+    command:
+      - postgres
+      - -c
+      - shared_buffers=64MB
+      - -c
+      - effective_cache_size=256MB
+      - -c
+      - work_mem=2MB
+      - -c
+      - maintenance_work_mem=32MB
+      - -c
+      - max_connections=40
     volumes:
-      - ../nginx/tevvit.conf.template:/etc/nginx/conf.d/default.conf:ro
-      - /etc/letsencrypt:/etc/letsencrypt:ro
-    depends_on:
-      - api
-      - shop-web
-      - owner-admin
-      - super-admin
+      - pgdata:/var/lib/postgresql/data
+      - ./postgres/init-roles.sh:/docker-entrypoint-initdb.d/10-init-roles.sh:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U tevvit -d tevvit"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    mem_limit: 384m
+    logging:
+      driver: json-file
+      options: { max-size: "10m", max-file: "3" }
 
   api:
-    image: ${CONTAINER_REGISTRY:-ghcr.io/tevvit}/tevvit-backend:${BACKEND_IMAGE_TAG:-latest}
-    container_name: tevvit-api
+    <<: *backend
     restart: unless-stopped
     entrypoint: ["/app/api"]
-    env_file:
-      - ./env/backend.env
     expose:
       - "8080"
     healthcheck:
@@ -34,38 +67,61 @@ services:
       interval: 15s
       timeout: 5s
       retries: 3
+    mem_limit: 384m
 
   worker:
-    image: ${CONTAINER_REGISTRY:-ghcr.io/tevvit}/tevvit-backend:${BACKEND_IMAGE_TAG:-latest}
-    container_name: tevvit-worker
+    <<: *backend
     restart: unless-stopped
     entrypoint: ["/app/worker"]
-    env_file:
-      - ./env/backend.env
+    mem_limit: 128m
+
+  # One-shot: docker compose run --rm migrate
+  migrate:
+    <<: *backend
+    profiles: ["tools"]
+    entrypoint: ["/app/migrate"]
+    command: ["up"]
 
   shop-web:
-    image: ${CONTAINER_REGISTRY:-ghcr.io/tevvit}/tevvit-shop-web:${SHOP_WEB_IMAGE_TAG:-latest}
-    container_name: tevvit-shop-web
-    restart: unless-stopped
-    env_file:
-      - ./env/shop-web.env
+    <<: *web
+    image: tevvit/tevvit-shop-web:${WEB_IMAGE_TAG:?set in /opt/tevvit/deploy/.env}
     expose:
       - "3000"
+    mem_limit: 256m
 
   owner-admin:
-    image: ${CONTAINER_REGISTRY:-ghcr.io/tevvit}/tevvit-owner-admin:${OWNER_ADMIN_IMAGE_TAG:-latest}
-    container_name: tevvit-owner-admin
-    restart: unless-stopped
-    env_file:
-      - ./env/owner-admin.env
+    <<: *web
+    image: tevvit/tevvit-owner-admin:${WEB_IMAGE_TAG:?set in /opt/tevvit/deploy/.env}
     expose:
       - "3001"
+    mem_limit: 192m
 
   super-admin:
-    image: ${CONTAINER_REGISTRY:-ghcr.io/tevvit}/tevvit-super-admin:${SUPER_ADMIN_IMAGE_TAG:-latest}
-    container_name: tevvit-super-admin
-    restart: unless-stopped
-    env_file:
-      - ./env/super-admin.env
+    <<: *web
+    image: tevvit/tevvit-super-admin:${WEB_IMAGE_TAG:?set in /opt/tevvit/deploy/.env}
     expose:
       - "3002"
+    mem_limit: 192m
+
+  nginx:
+    image: nginx:1.27-alpine
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ../nginx:/etc/nginx/conf.d:ro
+      - ${LETSENCRYPT_DIR:-/etc/letsencrypt}:/etc/letsencrypt:ro
+      - ${CERTBOT_WEBROOT:-/var/www/certbot}:/var/www/certbot:ro
+    depends_on:
+      - api
+      - shop-web
+      - owner-admin
+      - super-admin
+    mem_limit: 64m
+    logging:
+      driver: json-file
+      options: { max-size: "10m", max-file: "3" }
+
+volumes:
+  pgdata:

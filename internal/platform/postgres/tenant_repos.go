@@ -342,9 +342,16 @@ func (r *CustomerRepo) List(ctx context.Context, organizationID string, filter c
 			idx++
 		}
 		if q := strings.TrimSpace(filter.Query); q != "" {
-			conds = append(conds, fmt.Sprintf("(full_name ILIKE $%d OR phone_e164 ILIKE $%d OR COALESCE(email, '') ILIKE $%d)", idx, idx, idx))
-			args = append(args, "%"+q+"%")
-			idx++
+			if pq, ok := custapp.ParsePhoneQuery(q); ok {
+				// A number in any format, or its last few digits: compare digits only.
+				conds = append(conds, fmt.Sprintf("(full_name ILIKE $%d OR COALESCE(email, '') ILIKE $%d OR regexp_replace(phone_e164, '[^0-9]', '', 'g') LIKE $%d)", idx, idx, idx+1))
+				args = append(args, "%"+q+"%", pq.LikePattern())
+				idx += 2
+			} else {
+				conds = append(conds, fmt.Sprintf("(full_name ILIKE $%d OR phone_e164 ILIKE $%d OR COALESCE(email, '') ILIKE $%d)", idx, idx, idx))
+				args = append(args, "%"+q+"%")
+				idx++
+			}
 		}
 		if cursor := strings.TrimSpace(filter.Cursor); cursor != "" {
 			var cursorCreatedAt time.Time
@@ -908,12 +915,23 @@ func (r *WorkOrderRepo) List(ctx context.Context, organizationID string, filter 
 			idx++
 		}
 		if q := strings.TrimSpace(filter.Query); q != "" {
-			conds = append(conds, fmt.Sprintf(
-				"(w.reference_id ILIKE $%d OR w.item_name ILIKE $%d OR COALESCE(w.brand, '') ILIKE $%d OR COALESCE(w.model, '') ILIKE $%d OR COALESCE(w.serial_number, '') ILIKE $%d OR w.reported_issue ILIKE $%d)",
-				idx, idx, idx, idx, idx, idx,
-			))
+			// The customer's name, and their number in any format or its last few digits, also find the order.
+			customerMatch := fmt.Sprintf("c.full_name ILIKE $%d", idx)
 			args = append(args, "%"+q+"%")
+			phoneIdx := 0
+			if pq, ok := custapp.ParsePhoneQuery(q); ok {
+				phoneIdx = idx + 1
+				customerMatch += fmt.Sprintf(" OR regexp_replace(c.phone_e164, '[^0-9]', '', 'g') LIKE $%d", phoneIdx)
+				args = append(args, pq.LikePattern())
+			}
+			conds = append(conds, fmt.Sprintf(
+				"(w.reference_id ILIKE $%d OR w.item_name ILIKE $%d OR COALESCE(w.brand, '') ILIKE $%d OR COALESCE(w.model, '') ILIKE $%d OR COALESCE(w.serial_number, '') ILIKE $%d OR w.reported_issue ILIKE $%d OR EXISTS (SELECT 1 FROM customers c WHERE c.id = w.customer_id AND (%s)))",
+				idx, idx, idx, idx, idx, idx, customerMatch,
+			))
 			idx++
+			if phoneIdx != 0 {
+				idx++
+			}
 		}
 		if cursor := strings.TrimSpace(filter.Cursor); cursor != "" {
 			var cursorCreatedAt time.Time
@@ -1129,16 +1147,17 @@ func (r *InspectionRepo) Create(ctx context.Context, organizationID string, ins 
 		}
 		err := tx.Exec(ctx, `
 			INSERT INTO inspections (
-				id, work_order_id, physical_condition, findings, diagnostic_notes,
+				id, work_order_id, physical_condition, findings, diagnostic_notes, reason,
 				repair_feasible, assigned_technician_id, estimated_completion_at,
 				recorded_by, created_at
-			) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+			) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
 		`,
 			ins.ID,
 			ins.WorkOrderID,
 			ins.PhysicalCondition,
 			ins.Findings,
 			tenantNullString(ins.DiagnosticNotes),
+			tenantNullString(ins.Reason),
 			ins.RepairFeasible,
 			nullableUUID(ins.AssignedTechnicianID),
 			estCompletion,
@@ -1156,7 +1175,7 @@ func (r *InspectionRepo) ListByWorkOrder(ctx context.Context, organizationID, wo
 	items := []wodomain.Inspection{}
 	err := withTenantTx(ctx, r.starter, r.schemaLookup, organizationID, func(ctx context.Context, tx tenant.Tx) error {
 		rows, err := tx.Query(ctx, `
-			SELECT id::text, work_order_id::text, physical_condition, findings, diagnostic_notes,
+			SELECT id::text, work_order_id::text, physical_condition, findings, diagnostic_notes, reason,
 				repair_feasible, assigned_technician_id::text, estimated_completion_at,
 				recorded_by::text, created_at
 			FROM inspections
@@ -1174,6 +1193,7 @@ func (r *InspectionRepo) ListByWorkOrder(ctx context.Context, organizationID, wo
 			var (
 				ins             wodomain.Inspection
 				diagnosticNotes sql.NullString
+				reason          sql.NullString
 				assignedTech    sql.NullString
 				estCompletion   sql.NullTime
 			)
@@ -1183,6 +1203,7 @@ func (r *InspectionRepo) ListByWorkOrder(ctx context.Context, organizationID, wo
 				&ins.PhysicalCondition,
 				&ins.Findings,
 				&diagnosticNotes,
+				&reason,
 				&ins.RepairFeasible,
 				&assignedTech,
 				&estCompletion,
@@ -1193,6 +1214,7 @@ func (r *InspectionRepo) ListByWorkOrder(ctx context.Context, organizationID, wo
 			}
 			ins.OrganizationID = organizationID
 			ins.DiagnosticNotes = diagnosticNotes.String
+			ins.Reason = reason.String
 			ins.AssignedTechnicianID = assignedTech.String
 			if estCompletion.Valid {
 				t := estCompletion.Time.UTC()
@@ -1590,14 +1612,7 @@ func NewHandoverRepo(starter tenant.TxStarter, schemaLookup func(ctx context.Con
 }
 
 func mapHandoverTypeToDB(t wodomain.HandoverType) string {
-	switch t {
-	case wodomain.HandoverTypeDelivered, wodomain.HandoverTypeDeliveredRepaired:
-		return "DELIVERED"
-	case wodomain.HandoverTypeReturnedUnrepaired, wodomain.HandoverTypeReturnedRejected:
-		return "RETURNED_UNREPAIRED"
-	default:
-		return "DELIVERED"
-	}
+	return string(t)
 }
 
 func (r *HandoverRepo) Create(ctx context.Context, organizationID string, h wodomain.Handover) error {

@@ -1,0 +1,8 @@
+[Unit]
+Description=Renew Tevvit TLS certificate and reload Nginx
+After=tevvit.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/docker run --rm -v /etc/letsencrypt:/etc/letsencrypt -v /var/www/certbot:/var/www/certbot certbot/certbot:latest renew --webroot -w /var/www/certbot --quiet
+ExecStartPost=/bin/sh -c 'cd /opt/tevvit/deploy && /usr/bin/docker compose -p tevvit exec -T nginx nginx -s reload'

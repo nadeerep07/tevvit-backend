@@ -48,6 +48,16 @@ flowchart TD
     W4 -->|Free-Text / Media / Voice| W10["Ignore Without Storing Chat Content or Replying"]
 ```
 
+### Implementation status (2026-12-18)
+
+Implemented in `whatsapp.WebhookHandler` and `postgres/whatsapp_webhook.go`, with these differences from the diagram:
+
+- One platform-wide sender is supported. Events whose `phone_number_id` differs from `WHATSAPP_PHONE_NUMBER_ID` are ignored. Per-shop senders (`platform.whatsapp_integrations`) do not exist yet.
+- Delivery state is stored on `notification_outbox` (`delivery_status`). A `failed` callback dead-letters the job so staff can retry it.
+- Button payloads are versioned but not signed. Authenticity relies on Meta's HMAC plus the sender phone matching the customer.
+- Duplicate taps are rejected by quotation status rather than by a message-id table.
+- **Outbound gap**: no domain event enqueues notifications yet, so the worker has nothing to send.
+
 ## 3. Local Development Safety
 
 When `WHATSAPP_PROVIDER=mock`, `internal/platform/integrations/whatsapp` logs structured mock dispatches without making outbound HTTP requests to Meta. No live customer can ever be messaged from local or CI environments.

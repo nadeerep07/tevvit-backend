@@ -288,29 +288,29 @@ func TestPGOps06_InspectionPersistenceLinkedToWorkOrder(t *testing.T) {
 	if err := tenant.WithTenantTx(ctx, starter, func(ctx context.Context, tx tenant.Tx) error {
 		return tx.Exec(ctx, `
 INSERT INTO inspections (
-    id, work_order_id, physical_condition, findings, diagnostic_notes,
+    id, work_order_id, physical_condition, findings, diagnostic_notes, reason,
     repair_feasible, assigned_technician_id, estimated_completion_at, recorded_by
-) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
+) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
 			inspID, woID, "Minor frame scuffs, glass shattered",
 			"OLED panel damaged; logic board passes diagnostics",
 			"Requires genuine display assembly and waterproof seal",
-			true, techID, eta, techID)
+			"Repairable after display replacement", true, techID, eta, techID)
 	}); err != nil {
 		t.Fatalf("insert inspection: %v", err)
 	}
 
-	var gotWOID, gotCondition, gotFindings, gotNotes, gotTechID string
+	var gotWOID, gotCondition, gotFindings, gotNotes, gotReason, gotTechID string
 	var gotFeasible bool
 	if err := tenant.WithTenantTx(ctx, starter, func(ctx context.Context, tx tenant.Tx) error {
 		return tx.QueryRow(ctx, `
-SELECT work_order_id, physical_condition, findings, COALESCE(diagnostic_notes, ''), repair_feasible, assigned_technician_id
+SELECT work_order_id, physical_condition, findings, COALESCE(diagnostic_notes, ''), COALESCE(reason, ''), repair_feasible, assigned_technician_id
 FROM inspections
-WHERE id = $1`, inspID).Scan(&gotWOID, &gotCondition, &gotFindings, &gotNotes, &gotFeasible, &gotTechID)
+WHERE id = $1`, inspID).Scan(&gotWOID, &gotCondition, &gotFindings, &gotNotes, &gotReason, &gotFeasible, &gotTechID)
 	}); err != nil {
 		t.Fatalf("query inspection: %v", err)
 	}
 
-	if gotWOID != woID || !gotFeasible || gotTechID != techID || !strings.Contains(gotFindings, "OLED") || gotNotes == "" || gotCondition == "" {
+	if gotWOID != woID || !gotFeasible || gotTechID != techID || !strings.Contains(gotFindings, "OLED") || gotNotes == "" || gotReason == "" || gotCondition == "" {
 		t.Fatalf("unexpected inspection record: wo=%s feasible=%v tech=%s findings=%q", gotWOID, gotFeasible, gotTechID, gotFindings)
 	}
 }

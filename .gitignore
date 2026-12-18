@@ -58,3 +58,6 @@ tmp/
 
 # Local dev-up runtime PIDs, logs, and binaries
 .dev/
+
+# Production secrets live only on the server
+infrastructure/deploy/env/*.env

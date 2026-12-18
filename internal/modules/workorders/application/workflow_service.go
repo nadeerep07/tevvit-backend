@@ -487,6 +487,14 @@ func (s *Service) CreateQuotation(ctx context.Context, organizationID, workOrder
 	if idemKey != "" {
 		_ = s.quotations.SaveCreateIdempotency(ctx, orgID, woID, idemKey, q.ID)
 	}
+	if q.Status == domain.QuotationStatusSent && updated.Status == domain.StatusAwaitingCustomerApproval {
+		s.emit(ctx, orgID, WorkOrderEvent{
+			Event: EventQuotationReady, WorkOrderID: updated.ID, ReferenceID: updated.ReferenceID,
+			CustomerID: updated.CustomerID, ItemName: updated.ItemName, ActorUserID: strings.TrimSpace(in.ActorUserID),
+			QuotationID: q.ID, QuotationVersion: q.Version, QuoteTotalMinor: q.TotalMinor, Currency: q.CurrencyCode,
+			WhatsAppMode: string(updated.WhatsAppMode),
+		})
+	}
 	return q, nil
 }
 
@@ -765,6 +773,7 @@ func (s *Service) RecordHandover(ctx context.Context, organizationID, workOrderI
 	if idemKey != "" {
 		_ = s.handovers.SaveIdempotency(ctx, orgID, woID, idemKey, h)
 	}
+	s.emitStatusChange(ctx, orgID, prevStatus, updated, h.HandedOverBy)
 	return h, nil
 }
 

@@ -6,9 +6,9 @@
 
 | Domain | Target Container | Internal Port | Repository | Branding |
 | :--- | :--- | :---: | :--- | :--- |
-| `app.tevvit.com` | `shop-web` (Next.js PWA) | `3000` | `tevvit-web` | Tevvit pre-auth -> Dynamic Tenant |
-| `owner.tevvit.com` | `owner-admin` (Next.js) | `3001` | `tevvit-web` | Tevvit pre-auth -> Dynamic Tenant |
-| `admin.tevvit.com` | `super-admin` (Next.js) | `3002` | `tevvit-web` | Permanent Tevvit Branding |
+| `web.tevvit.com` | `shop-web` (Next.js PWA) | `3000` | `tevvit-web` | Tevvit pre-auth -> Dynamic Tenant |
+| `business.tevvit.com` | `owner-admin` (Next.js) | `3001` | `tevvit-web` | Tevvit pre-auth -> Dynamic Tenant |
+| `hq.tevvit.com` | `super-admin` (Next.js) | `3002` | `tevvit-web` | Permanent Tevvit Branding |
 | `api.tevvit.com` | `api` (Go REST API) | `8080` | `tevvit-backend` | N/A (Backend) |
 | *(internal only)* | `worker` (Go River Worker) | — | `tevvit-backend` | N/A |
 | `tevvit.com` | Company marketing site | — | Separate | Tevvit |

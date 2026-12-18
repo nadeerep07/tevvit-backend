@@ -24,14 +24,22 @@ func NewInMemorySubscriptionRepository() *InMemorySubscriptionRepository {
 }
 
 // Create stores a new versioned subscription agreement snapshot.
-func (r *InMemorySubscriptionRepository) Create(_ context.Context, ag domain.SubscriptionAgreement) error {
+func (r *InMemorySubscriptionRepository) Create(_ context.Context, ag domain.SubscriptionAgreement) (domain.SubscriptionAgreement, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if ag.IdempotencyKey != "" {
+		for _, existing := range r.byOrgID[ag.OrganizationID] {
+			if existing.IdempotencyKey == ag.IdempotencyKey {
+				return cloneAgreement(existing), nil
+			}
+		}
+	}
+	ag.Version = len(r.byOrgID[ag.OrganizationID]) + 1
 
 	cp := cloneAgreement(ag)
 	r.byOrgID[ag.OrganizationID] = append(r.byOrgID[ag.OrganizationID], cp)
 	r.byID[ag.ID] = cp
-	return nil
+	return cloneAgreement(cp), nil
 }
 
 // GetLatestByOrganization returns the highest-version agreement for an organization, or nil if none exists.

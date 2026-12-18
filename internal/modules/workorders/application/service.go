@@ -217,6 +217,8 @@ type Service struct {
 	orgConfig    OrganizationConfigReader
 	customers    CustomerReader
 	payments     PaymentReader
+	events       WorkOrderEventNotifier
+	cancelReqs   CancelRequestStore
 	now          func() time.Time
 }
 
@@ -483,6 +485,11 @@ func (s *Service) CreateWorkOrder(ctx context.Context, organizationID string, in
 	if idemKey != "" {
 		_ = s.workOrders.SaveCreateIdempotency(ctx, orgID, idemKey, wo.ID)
 	}
+	s.emit(ctx, orgID, WorkOrderEvent{
+		Event: EventWorkOrderReceived, WorkOrderID: wo.ID, ReferenceID: wo.ReferenceID,
+		CustomerID: wo.CustomerID, ItemName: wo.ItemName, ActorUserID: strings.TrimSpace(in.ActorUserID),
+		WhatsAppMode: string(wo.WhatsAppMode),
+	})
 	return wo, nil
 }
 
@@ -650,6 +657,7 @@ func (s *Service) ExecuteTransition(ctx context.Context, organizationID, workOrd
 	if idemKey != "" {
 		_ = s.workOrders.SaveTransitionIdempotency(ctx, orgID, woID, idemKey, updated)
 	}
+	s.emitStatusChange(ctx, orgID, prevStatus, updated, strings.TrimSpace(in.ActorUserID))
 	return updated, nil
 }
 

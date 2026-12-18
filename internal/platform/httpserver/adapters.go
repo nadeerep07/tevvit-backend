@@ -13,6 +13,7 @@ import (
 	authapp "github.com/tevvit/tevvit-backend/internal/modules/auth/application"
 	authdomain "github.com/tevvit/tevvit-backend/internal/modules/auth/domain"
 	authtransport "github.com/tevvit/tevvit-backend/internal/modules/auth/transport"
+	notifapp "github.com/tevvit/tevvit-backend/internal/modules/notifications/application"
 	orgapp "github.com/tevvit/tevvit-backend/internal/modules/organizations/application"
 	orgdomain "github.com/tevvit/tevvit-backend/internal/modules/organizations/domain"
 	payapp "github.com/tevvit/tevvit-backend/internal/modules/payments/application"
@@ -594,16 +595,23 @@ func (a mediaStorageAdapter) ValidateConfirmMetadata(organizationID, purpose, pu
 	if err := a.policy.Validate(mimeType, bytesSize); err != nil {
 		return "", "", mapMediaErr(err)
 	}
-	orgHash, err := media.HashOrganizationID(organizationID)
+	folder, err := media.BuildAssetFolder(organizationID, p)
 	if err != nil {
 		return "", "", mapMediaErr(err)
 	}
-	expectedPrefix := fmt.Sprintf("tevvit/%s/", orgHash)
+	expectedPrefix := folder + "/"
 	cleanPublicID := strings.TrimSpace(publicID)
 	if !strings.HasPrefix(cleanPublicID, expectedPrefix) || len(cleanPublicID) <= len(expectedPrefix) || strings.Contains(cleanPublicID, "..") {
 		return "", "", fmt.Errorf("%w: public_id does not belong to organization media namespace", wodomain.ErrInvalidMediaAsset)
 	}
 	return string(p), strings.ToLower(strings.TrimSpace(mimeType)), nil
+}
+
+func (a mediaStorageAdapter) VerifyUpload(ctx context.Context, publicID string, version int64, signature string) error {
+	if a.storage == nil {
+		return wodomain.ErrMediaStorageUnavailable
+	}
+	return mapMediaErr(a.storage.VerifyUploadResponse(ctx, publicID, version, signature))
 }
 
 func (a mediaStorageAdapter) BuildURLs(ctx context.Context, asset wodomain.MediaAsset) (string, string, error) {
@@ -654,4 +662,22 @@ func mapMediaErr(err error) error {
 		return wodomain.ErrMediaStorageUnavailable
 	}
 	return fmt.Errorf("%w: %v", wodomain.ErrInvalidMediaAsset, err)
+}
+
+// WorkOrderMessageNotifier turns work order milestones into customer messages.
+type WorkOrderMessageNotifier struct {
+	Messages *notifapp.Service
+}
+
+// NotifyWorkOrderEvent implements woapp.WorkOrderEventNotifier.
+func (n WorkOrderMessageNotifier) NotifyWorkOrderEvent(ctx context.Context, organizationID string, ev woapp.WorkOrderEvent) {
+	if n.Messages == nil {
+		return
+	}
+	n.Messages.NotifyWorkOrderEvent(ctx, organizationID, notifapp.MessageEventInput{
+		Event: ev.Event, WorkOrderID: ev.WorkOrderID, ReferenceID: ev.ReferenceID, CustomerID: ev.CustomerID,
+		ItemName: ev.ItemName, ActorUserID: ev.ActorUserID, QuotationID: ev.QuotationID,
+		QuotationVersion: ev.QuotationVersion, QuoteTotalMinor: ev.QuoteTotalMinor, Currency: ev.Currency,
+		WhatsAppMode: ev.WhatsAppMode,
+	})
 }

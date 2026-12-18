@@ -109,6 +109,33 @@ func (c *CloudAPIClient) SendTextTestMessage(ctx context.Context, recipientE164,
 	return c.postMessage(ctx, payload)
 }
 
+// SendTemplateMessage sends a named template, including Meta's hello_world test template.
+func (c *CloudAPIClient) SendTemplateMessage(ctx context.Context, recipientE164, name, language string) (SendResult, error) {
+	toDigits, err := NormalizeE164Digits(recipientE164)
+	if err != nil {
+		return SendResult{}, fmt.Errorf("invalid recipient: %w", err)
+	}
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return SendResult{}, errors.New("template name must not be empty")
+	}
+	language = strings.TrimSpace(language)
+	if language == "" {
+		language = "en_US"
+	}
+	payload := map[string]any{
+		"messaging_product": "whatsapp",
+		"recipient_type":    "individual",
+		"to":                toDigits,
+		"type":              "template",
+		"template": map[string]any{
+			"name":     name,
+			"language": map[string]any{"code": language},
+		},
+	}
+	return c.postMessage(ctx, payload)
+}
+
 // SendQuotationQuickReply sends a quotation message with structured Approve and Decline buttons
 // bound to:
 //   - quote_approve:<org_id>:<quote_id>:v<version>
@@ -344,4 +371,75 @@ func parseGraphAPIError(statusCode int, body []byte) error {
 		StatusCode: statusCode,
 		Message:    strings.TrimSpace(string(body)),
 	}
+}
+
+// TemplateSend is one message built from the template catalogue.
+type TemplateSend struct {
+	RecipientE164 string
+	Template      MessageTemplate
+	Vars          map[string]string
+	// ButtonPayloads holds the payload for each quick-reply button, keyed by kind.
+	ButtonPayloads map[ButtonKind]string
+	// TrackingToken is appended to TrackingURLPrefix for the link button.
+	TrackingToken string
+}
+
+// SendCatalogueTemplate sends an approved catalogue template with its values and buttons.
+func (c *CloudAPIClient) SendCatalogueTemplate(ctx context.Context, in TemplateSend) (SendResult, error) {
+	toDigits, err := NormalizeE164Digits(in.RecipientE164)
+	if err != nil {
+		return SendResult{}, fmt.Errorf("invalid recipient: %w", err)
+	}
+	payload, err := buildCatalogueTemplatePayload(toDigits, in)
+	if err != nil {
+		return SendResult{}, err
+	}
+	return c.postMessage(ctx, payload)
+}
+
+func buildCatalogueTemplatePayload(toDigits string, in TemplateSend) (map[string]any, error) {
+	t := in.Template
+	params := make([]map[string]any, 0, len(t.Vars))
+	for _, v := range t.Values(in.Vars) {
+		params = append(params, map[string]any{"type": "text", "text": v})
+	}
+	components := []map[string]any{{"type": "body", "parameters": params}}
+	for i, b := range t.Buttons {
+		if b.Kind == ButtonTrack {
+			token := strings.TrimSpace(in.TrackingToken)
+			if token == "" {
+				return nil, fmt.Errorf("template %s needs a tracking link", t.Name)
+			}
+			components = append(components, map[string]any{
+				"type": "button", "sub_type": "url", "index": fmt.Sprint(i),
+				"parameters": []map[string]any{{"type": "text", "text": token}},
+			})
+			continue
+		}
+		p := strings.TrimSpace(in.ButtonPayloads[b.Kind])
+		if p == "" {
+			return nil, fmt.Errorf("template %s: no payload for %s button", t.Name, b.Kind)
+		}
+		components = append(components, map[string]any{
+			"type": "button", "sub_type": "quick_reply", "index": fmt.Sprint(i),
+			"parameters": []map[string]any{{"type": "payload", "payload": p}},
+		})
+	}
+	return map[string]any{
+		"messaging_product": "whatsapp",
+		"recipient_type":    "individual",
+		"to":                toDigits,
+		"type":              "template",
+		"template": map[string]any{
+			"name":       t.Name,
+			"language":   map[string]any{"code": t.Language},
+			"components": components,
+		},
+	}, nil
+}
+
+// SendReply sends free text. Only valid inside the 24-hour window that opens when the customer
+// writes or taps a button, which is exactly when Tevvit replies.
+func (c *CloudAPIClient) SendReply(ctx context.Context, recipientE164, body string) (SendResult, error) {
+	return c.SendTextTestMessage(ctx, recipientE164, body)
 }

@@ -1,0 +1,18 @@
+[Unit]
+Description=Tevvit production stack
+Requires=docker.service
+After=docker.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+WorkingDirectory=/opt/tevvit/deploy
+ExecStartPre=/opt/tevvit/deploy/scripts/load-secrets.sh
+ExecStart=/usr/bin/docker compose -p tevvit -f docker-compose.prod.yml up -d --remove-orphans
+ExecReload=/opt/tevvit/deploy/scripts/load-secrets.sh
+ExecReload=/usr/bin/docker compose -p tevvit -f docker-compose.prod.yml up -d --remove-orphans
+TimeoutStartSec=600
+
+[Install]
+WantedBy=multi-user.target

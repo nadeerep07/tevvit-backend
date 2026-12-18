@@ -147,3 +147,14 @@ func (m *MockMediaStorage) DeleteAsset(_ context.Context, asset AssetMetadata) e
 	m.mu.Unlock()
 	return nil
 }
+
+// VerifyUploadResponse accepts any upload in mock mode: no real provider signs responses.
+func (m *MockMediaStorage) VerifyUploadResponse(_ context.Context, publicID string, _ int64, _ string) error {
+	if m.Unavailable {
+		return ErrStorageUnavailable
+	}
+	if strings.TrimSpace(publicID) == "" {
+		return fmt.Errorf("%w: public_id is required", ErrInvalidAssetRequest)
+	}
+	return nil
+}

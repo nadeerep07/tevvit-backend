@@ -1,0 +1,60 @@
+package domain
+
+import (
+	"errors"
+	"time"
+)
+
+// SessionPolicyKey identifies the trusted application session profile selected by
+// the authentication transport. It is persisted across refresh-token rotation.
+type SessionPolicyKey string
+
+const (
+	SessionPolicyHQ        SessionPolicyKey = "hq"
+	SessionPolicyOwner     SessionPolicyKey = "owner_admin"
+	SessionPolicyWorkspace SessionPolicyKey = "workspace"
+	SessionPolicyMobile    SessionPolicyKey = "mobile"
+)
+
+// SessionPolicy bounds access tokens, inactivity, and total authenticated time.
+type SessionPolicy struct {
+	AccessTokenTTL  time.Duration
+	IdleTimeout     time.Duration
+	AbsoluteTimeout time.Duration
+}
+
+// SessionPolicies holds the application-specific session limits.
+type SessionPolicies map[SessionPolicyKey]SessionPolicy
+
+// DefaultSessionPolicies returns the founder-approved session limits.
+func DefaultSessionPolicies() SessionPolicies {
+	return SessionPolicies{
+		SessionPolicyHQ:        {AccessTokenTTL: 5 * time.Minute, IdleTimeout: 10 * time.Minute, AbsoluteTimeout: 4 * time.Hour},
+		SessionPolicyOwner:     {AccessTokenTTL: 10 * time.Minute, IdleTimeout: 15 * time.Minute, AbsoluteTimeout: 8 * time.Hour},
+		SessionPolicyWorkspace: {AccessTokenTTL: 15 * time.Minute, IdleTimeout: 30 * time.Minute, AbsoluteTimeout: 12 * time.Hour},
+		SessionPolicyMobile:    {AccessTokenTTL: 15 * time.Minute, IdleTimeout: 30 * time.Minute, AbsoluteTimeout: 12 * time.Hour},
+	}
+}
+
+// Validate rejects incomplete or unsafe policy configurations.
+func (p SessionPolicies) Validate() error {
+	for _, key := range []SessionPolicyKey{SessionPolicyHQ, SessionPolicyOwner, SessionPolicyWorkspace, SessionPolicyMobile} {
+		policy, ok := p[key]
+		if !ok || policy.AccessTokenTTL <= 0 || policy.IdleTimeout <= 0 || policy.AbsoluteTimeout <= 0 {
+			return errors.New("all session policies require positive access, idle, and absolute limits")
+		}
+		if policy.AccessTokenTTL > policy.IdleTimeout || policy.IdleTimeout > policy.AbsoluteTimeout {
+			return errors.New("session policy must satisfy access token <= idle <= absolute timeout")
+		}
+	}
+	return nil
+}
+
+// For returns a policy, falling back to workspace only for an empty legacy key.
+func (p SessionPolicies) For(key SessionPolicyKey) (SessionPolicy, bool) {
+	if key == "" {
+		key = SessionPolicyWorkspace
+	}
+	policy, ok := p[key]
+	return policy, ok
+}

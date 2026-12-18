@@ -101,9 +101,26 @@ type DeliveryStatusEvent struct {
 // Free-text message bodies, media, voice notes, and all other incoming content are
 // intentionally discarded and NEVER retained.
 type ParsedWebhookEvents struct {
-	ButtonReplies     []ButtonReplyEvent
-	DeliveryStatuses  []DeliveryStatusEvent
+	ButtonReplies    []ButtonReplyEvent
+	DeliveryStatuses []DeliveryStatusEvent
+	// TypedMessages records who wrote something other than a button tap (text, photo, voice
+	// note…) so Tevvit can answer once. The content itself is never decoded or kept.
+	TypedMessages     []TypedMessageEvent
 	DiscardedMessages int
+}
+
+// TypedMessageEvent is a customer message Tevvit does not read, without its content.
+type TypedMessageEvent struct {
+	MessageID     string
+	PhoneNumberID string
+	SenderDigits  string
+}
+
+// autoReplyTypes are the message types a person types or sends on purpose. Reactions, system
+// notices and unsupported types never get an automatic answer.
+var autoReplyTypes = map[string]bool{
+	"text": true, "image": true, "audio": true, "video": true, "document": true,
+	"sticker": true, "location": true, "contacts": true,
 }
 
 // ParseWebhookPayload parses a raw Meta WhatsApp Cloud API webhook JSON payload.
@@ -234,6 +251,13 @@ func ParseWebhookPayload(rawBody []byte) (ParsedWebhookEvents, error) {
 					// Explicitly discard free-text messages, media, voice notes, stickers,
 					// locations, reactions, and any other unstructured message content.
 					out.DiscardedMessages++
+					if autoReplyTypes[msg.Type] && strings.TrimSpace(msg.From) != "" {
+						out.TypedMessages = append(out.TypedMessages, TypedMessageEvent{
+							MessageID:     strings.TrimSpace(msg.ID),
+							PhoneNumberID: phoneNumberID,
+							SenderDigits:  strings.TrimSpace(msg.From),
+						})
+					}
 				}
 			}
 		}

@@ -77,6 +77,38 @@ func TestJWTSigner_ExpiredToken(t *testing.T) {
 	}
 }
 
+func TestJWTSigner_UsesSessionPolicyTTL(t *testing.T) {
+	now := time.Date(2026, 12, 14, 10, 0, 0, 0, time.UTC)
+	signer, err := NewJWTSigner("super-secret-signing-key-at-least-32-chars", 15*time.Minute)
+	if err != nil {
+		t.Fatalf("NewJWTSigner() error = %v", err)
+	}
+	signer.WithClock(func() time.Time { return now })
+	signer.WithAccessTokenTTLResolver(func(identity domain.Identity) time.Duration {
+		if identity.SessionPolicyKey == domain.SessionPolicyHQ {
+			return 5 * time.Minute
+		}
+		return 15 * time.Minute
+	})
+	token, expiresIn, err := signer.Issue(domain.Identity{
+		UserID:           "admin-1",
+		SessionID:        "session-1",
+		Audience:         domain.AudiencePlatformAdmin,
+		Role:             domain.RolePlatformAdmin,
+		SessionPolicyKey: domain.SessionPolicyHQ,
+	})
+	if err != nil {
+		t.Fatalf("Issue(): %v", err)
+	}
+	if expiresIn != 300 {
+		t.Fatalf("HQ expires_in_seconds = %d, want 300", expiresIn)
+	}
+	now = now.Add(5 * time.Minute)
+	if _, err := signer.Verify(token); !errors.Is(err, domain.ErrTokenExpired) {
+		t.Fatalf("HQ token at 5m = %v, want ErrTokenExpired", err)
+	}
+}
+
 func TestJWTSigner_TamperedSignatureAndAlgNoneRejected(t *testing.T) {
 	now := time.Date(2026, 12, 11, 10, 0, 0, 0, time.UTC)
 	signer, err := NewJWTSigner("super-secret-signing-key-at-least-32-chars", 15*time.Minute)

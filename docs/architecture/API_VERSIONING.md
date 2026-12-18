@@ -2,6 +2,8 @@
 
 Installed Flutter mobile applications cannot be updated instantaneously across all user devices. API compatibility is therefore a first-class engineering invariant.
 
+The additive contract published on 2026-12-13 is OpenAPI contract version `1.3.0` under the unchanged `/api/v1` major path. Both web and Flutter consumer `contracts.lock.json` pins track this contract version; contract versioning does not replace API major versioning.
+
 ## 1. Version Separation
 
 - **API Major Version** (`/api/v1`, `/api/v2`): Governs wire contract compatibility.

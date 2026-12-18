@@ -17,12 +17,18 @@ import (
 	"github.com/tevvit/tevvit-backend/internal/modules/auth/security"
 	"github.com/tevvit/tevvit-backend/internal/platform/integrations"
 	"github.com/tevvit/tevvit-backend/internal/platform/integrations/email"
+	"github.com/tevvit/tevvit-backend/internal/platform/integrations/media"
 	"github.com/tevvit/tevvit-backend/internal/platform/integrations/outbox"
 	"github.com/tevvit/tevvit-backend/internal/platform/postgres"
 	"github.com/tevvit/tevvit-backend/internal/platform/tenant"
 )
 
-func setupPhaseCTestEnv(t *testing.T, emailProvider, storageProvider string) (*phaseBTestEnv, *email.MockEmailSender) {
+func setupPhaseCTestEnv(t *testing.T, emailProvider, storageProvider string, cloudinary ...media.CloudinaryConfig) (*phaseBTestEnv, *email.MockEmailSender) {
+	return setupPhaseCTestEnvWith(t, emailProvider, storageProvider, firstCloudinaryConfig(cloudinary))
+}
+
+// setupPhaseCTestEnvWith builds the PostgreSQL runtime with optional RuntimeConfig overrides.
+func setupPhaseCTestEnvWith(t *testing.T, emailProvider, storageProvider string, cloudinaryCfg media.CloudinaryConfig, runtimeOptions ...func(*postgres.RuntimeConfig)) (*phaseBTestEnv, *email.MockEmailSender) {
 	t.Helper()
 
 	dsn := strings.TrimSpace(os.Getenv(testDatabaseURLEnv))
@@ -51,7 +57,7 @@ func setupPhaseCTestEnv(t *testing.T, emailProvider, storageProvider string) (*p
 		KeyLength:   32,
 	}
 
-	rt, err := postgres.BuildAPIRuntime(db, postgres.RuntimeConfig{
+	rc := postgres.RuntimeConfig{
 		JWTSecret:             "pg-phase-c-integration-secret-key-32-bytes-min",
 		AccessTokenTTL:        15 * time.Minute,
 		RefreshTokenTTL:       7 * 24 * time.Hour,
@@ -59,10 +65,15 @@ func setupPhaseCTestEnv(t *testing.T, emailProvider, storageProvider string) (*p
 		AppPublicWebURL:       "http://localhost:3001",
 		EmailProvider:         emailProvider,
 		StorageProvider:       storageProvider,
+		CloudinaryConfig:      cloudinaryCfg,
 		CookieSecure:          false,
 		AllowEnvAdminFallback: false,
 		Argon2Params:          &fastArgon,
-	}, discardLogger())
+	}
+	for _, opt := range runtimeOptions {
+		opt(&rc)
+	}
+	rt, err := postgres.BuildAPIRuntime(db, rc, discardLogger())
 	if err != nil {
 		_ = db.Close()
 		t.Fatalf("BuildAPIRuntime: %v", err)
@@ -97,6 +108,9 @@ func setupPhaseCTestEnv(t *testing.T, emailProvider, storageProvider string) (*p
 			_, _ = db.ExecContext(cleanCtx, `DELETE FROM platform.subscription_agreements WHERE organization_id = $1`, orgID)
 			_, _ = db.ExecContext(cleanCtx, `DELETE FROM platform.tenant_provisioning_runs WHERE organization_id = $1`, orgID)
 			_, _ = db.ExecContext(cleanCtx, `DELETE FROM platform.organizations WHERE id = $1`, orgID)
+			// Shops with invoices cannot be deleted (financial records are immutable); retire them so
+			// fleet migrations and HQ pages skip their dropped schema.
+			_, _ = db.ExecContext(cleanCtx, `UPDATE platform.organizations SET status = 'ARCHIVED', provisioning_status = 'FAILED' WHERE id = $1`, orgID)
 		}
 		for _, emailAddr := range env.createdUserEmails {
 			_, _ = db.ExecContext(cleanCtx, `DELETE FROM platform.password_reset_tokens WHERE user_id IN (SELECT id FROM platform.users WHERE email = $1)`, emailAddr)
@@ -594,4 +608,11 @@ func TestPGPhaseC05_NotificationFeedAndIdempotentRetry(t *testing.T) {
 	if listAfter.FailedCount != 0 {
 		t.Fatalf("expected failed_count=0 after retry, got %d (%s)", listAfter.FailedCount, string(listAfterRaw))
 	}
+}
+
+func firstCloudinaryConfig(cfgs []media.CloudinaryConfig) media.CloudinaryConfig {
+	if len(cfgs) > 0 {
+		return cfgs[0]
+	}
+	return media.CloudinaryConfig{}
 }

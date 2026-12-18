@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/tevvit/tevvit-backend/internal/platform/platformops"
 	"log/slog"
 	"net/http"
 	"strings"
@@ -15,6 +16,8 @@ import (
 	authdomain "github.com/tevvit/tevvit-backend/internal/modules/auth/domain"
 	"github.com/tevvit/tevvit-backend/internal/modules/auth/security"
 	authtransport "github.com/tevvit/tevvit-backend/internal/modules/auth/transport"
+	billingapp "github.com/tevvit/tevvit-backend/internal/modules/billing/application"
+	billingtransport "github.com/tevvit/tevvit-backend/internal/modules/billing/transport"
 	custapp "github.com/tevvit/tevvit-backend/internal/modules/customers/application"
 	custdomain "github.com/tevvit/tevvit-backend/internal/modules/customers/domain"
 	custtransport "github.com/tevvit/tevvit-backend/internal/modules/customers/transport"
@@ -36,6 +39,7 @@ import (
 	wodomain "github.com/tevvit/tevvit-backend/internal/modules/workorders/domain"
 	wotransport "github.com/tevvit/tevvit-backend/internal/modules/workorders/transport"
 	"github.com/tevvit/tevvit-backend/internal/platform/integrations/media"
+	"github.com/tevvit/tevvit-backend/internal/platform/integrations/whatsapp"
 	"github.com/tevvit/tevvit-backend/internal/platform/tenant"
 )
 
@@ -50,6 +54,7 @@ type Dependencies struct {
 	ProductTourRepo     producttourapp.Repository
 	OrgService          *orgapp.Service
 	SubService          *subapp.Service
+	BillingService      *billingapp.Service
 	CustomerService     *custapp.Service
 	WorkOrderService    *woapp.Service
 	PaymentService      *payapp.Service
@@ -60,6 +65,17 @@ type Dependencies struct {
 	TrustedProxies      []string
 	LoginRateLimiter    *authtransport.AuthRateLimiter
 	RefreshRateLimiter  *authtransport.AuthRateLimiter
+	// LoginLockout locks an email or IP after repeated failed logins; nil uses the defaults.
+	LoginLockout    *authtransport.LoginLockout
+	WhatsAppWebhook whatsapp.WebhookHandler
+	// PlatformAuditLogs serves the HQ global audit log; nil answers 503.
+	PlatformAuditLogs PlatformAuditLogReader
+	// PlatformOps serves the HQ overview, cross-shop invoices, health and announcements; nil answers 503.
+	PlatformOps platformops.Store
+	// PlatformAuditWriter records HQ announcement actions; nil skips auditing.
+	PlatformAuditWriter PlatformAuditWriter
+	// System describes this deployment on the HQ health page.
+	System SystemInfo
 }
 
 // NewRouter builds the core HTTP handler with safe local defaults while preserving backward compatibility.
@@ -155,7 +171,27 @@ func NewRouterWithDeps(deps Dependencies) http.Handler {
 
 	notifSvc := deps.NotificationService
 	if notifSvc == nil {
-		notifSvc = notifapp.NewService(notifapp.NewInMemoryNotificationRepository())
+		// Database-free mode: messages are kept in memory and links open WhatsApp on the device.
+		notifSvc = notifapp.NewService(notifapp.NewInMemoryNotificationRepository()).
+			WithMessages(notifapp.NewInMemoryMessageStore(), notifapp.MessageDeps{
+				Customer: func(ctx context.Context, orgID, customerID string) (*notifapp.MessageCustomer, error) {
+					c, err := custSvc.GetCustomer(ctx, orgID, customerID)
+					if err != nil {
+						return nil, err
+					}
+					return &notifapp.MessageCustomer{FullName: c.FullName, PhoneE164: c.PhoneE164, WhatsAppConsent: c.WhatsAppConsent}, nil
+				},
+				ShopName: func(ctx context.Context, orgID string) string {
+					if org, err := orgSvc.GetOrganization(ctx, orgID); err == nil {
+						return org.BusinessName
+					}
+					return ""
+				},
+				Logger: deps.Logger,
+			})
+		if deps.WorkOrderService == nil {
+			woSvc.SetEventNotifier(WorkOrderMessageNotifier{Messages: notifSvc})
+		}
 	}
 
 	paySvc := deps.PaymentService
@@ -190,7 +226,9 @@ func NewRouterWithDeps(deps Dependencies) http.Handler {
 	subHandler := subtransport.Handler{
 		Service:   subSvc,
 		OrgExists: orgSvc.Exists,
+		Billing:   deps.BillingService,
 	}
+	billingHandler := billingtransport.Handler{Service: deps.BillingService, Subscriptions: subSvc}
 	custHandler := custtransport.Handler{
 		Service: custSvc,
 	}
@@ -210,6 +248,10 @@ func NewRouterWithDeps(deps Dependencies) http.Handler {
 	loginLimiter := deps.LoginRateLimiter
 	if loginLimiter == nil {
 		loginLimiter = authtransport.NewAuthRateLimiter(60, 30, time.Minute, deps.TrustedProxies)
+	}
+	loginLockout := deps.LoginLockout
+	if loginLockout == nil {
+		loginLockout = authtransport.NewLoginLockout(authtransport.LoginLockoutConfig{TrustedProxies: deps.TrustedProxies})
 	}
 	refreshLimiter := deps.RefreshRateLimiter
 	if refreshLimiter == nil {
@@ -244,7 +286,12 @@ func NewRouterWithDeps(deps Dependencies) http.Handler {
 	requirePlatformSubManage := authtransport.RequirePermission(authdomain.PermPlatformSubscriptionsManage)
 
 	// Public authentication & recovery endpoints (rate-limited per IP and email)
-	mux.Handle("POST /api/v1/auth/login", loginLimiter.Middleware(http.HandlerFunc(authHandler.Login)))
+	mux.Handle("POST /api/v1/auth/login", loginLimiter.Middleware(loginLockout.Middleware(http.HandlerFunc(authHandler.Login))))
+	// HQ two-step sign-in (SEC-T401-01): same per-IP limits and lockout as password login.
+	mfaGuard := func(h http.HandlerFunc) http.Handler { return loginLimiter.Middleware(loginLockout.Middleware(h)) }
+	mux.Handle("POST /api/v1/auth/mfa/verify", mfaGuard(authHandler.MFAVerify))
+	mux.Handle("POST /api/v1/auth/mfa/totp/enroll", mfaGuard(authHandler.MFAEnroll))
+	mux.Handle("POST /api/v1/auth/mfa/totp/confirm", mfaGuard(authHandler.MFAConfirm))
 	mux.Handle("POST /api/v1/auth/refresh", refreshLimiter.Middleware(http.HandlerFunc(authHandler.Refresh)))
 	mux.Handle("GET /api/v1/auth/recovery-config", http.HandlerFunc(authHandler.RecoveryConfig))
 	mux.Handle("POST /api/v1/auth/forgot-password", loginLimiter.Middleware(http.HandlerFunc(authHandler.ForgotPassword)))
@@ -261,13 +308,39 @@ func NewRouterWithDeps(deps Dependencies) http.Handler {
 	mux.Handle("GET /api/v1/organizations", authenticate(requirePasswordChanged(requireShop(http.HandlerFunc(orgHandler.ListUserOrganizations)))))
 	mux.Handle("GET /api/v1/organization", authenticate(requireShopActive(http.HandlerFunc(orgHandler.GetOrganization))))
 	mux.Handle("PATCH /api/v1/organization", authenticate(requireCSRF(requireShopActive(requireBrandingWrite(http.HandlerFunc(orgHandler.UpdateOrganizationBranding))))))
+	logoStorage := deps.MediaStorage
+	if logoStorage == nil {
+		logoStorage = media.NewMockMediaStorage()
+	}
+	logoHandler := logoUploadHandler{storage: logoStorage}
+	mux.Handle("POST /api/v1/organization/logo/presign", authenticate(requireCSRF(requireShopActive(requireBrandingWrite(http.HandlerFunc(logoHandler.Presign))))))
+	mux.Handle("POST /api/v1/organization/logo/confirm", authenticate(requireCSRF(requireShopActive(requireBrandingWrite(http.HandlerFunc(logoHandler.Confirm))))))
 	mux.Handle("GET /api/v1/organization/entitlements", authenticate(requireShopActive(http.HandlerFunc(subHandler.GetOrganizationEntitlements))))
+	requireBillingView := authtransport.RequirePermission(authdomain.PermSubscriptionView)
+	mux.Handle("GET /api/v1/organization/billing/invoices", authenticate(requireShopActive(requireBillingView(http.HandlerFunc(billingHandler.ListOrganizationInvoices)))))
+	mux.Handle("GET /api/v1/organization/billing/payment-instructions", authenticate(requireShopActive(requireBillingView(http.HandlerFunc(billingHandler.GetOrganizationPaymentInstructions)))))
+	mux.Handle("GET /api/v1/organization/billing/invoices/{invoice_id}/pdf", authenticate(requireShopActive(requireBillingView(http.HandlerFunc(billingHandler.GetOrganizationInvoicePDF)))))
+	mux.Handle("POST /api/v1/organization/billing/invoices/{invoice_id}/payment-reports", authenticate(requireCSRF(requireShopActive(requireBillingView(http.HandlerFunc(billingHandler.ReportOrganizationPayment))))))
 	mux.Handle("GET /api/v1/organization/staff", authenticate(requireShopActive(http.HandlerFunc(orgHandler.ListOrganizationStaff))))
 	mux.Handle("POST /api/v1/organization/staff", authenticate(requireCSRF(requireShopActive(http.HandlerFunc(orgHandler.CreateOrganizationStaff)))))
 	mux.Handle("PATCH /api/v1/organization/staff/{user_id}", authenticate(requireCSRF(requireShopActive(http.HandlerFunc(orgHandler.UpdateOrganizationStaff)))))
 	mux.Handle("POST /api/v1/organization/staff/{user_id}/deactivate", authenticate(requireCSRF(requireShopActive(http.HandlerFunc(orgHandler.DeactivateOrganizationStaff)))))
 	mux.Handle("POST /api/v1/organization/staff/{user_id}/reactivate", authenticate(requireCSRF(requireShopActive(http.HandlerFunc(orgHandler.ReactivateOrganizationStaff)))))
 	mux.Handle("POST /api/v1/organization/staff/{user_id}/reset-password", authenticate(requireCSRF(requireShopActive(http.HandlerFunc(orgHandler.ResetOrganizationStaffPassword)))))
+	// Customer WhatsApp messages: owners/managers choose AUTO/ASK/OFF per event; staff send or skip.
+	requireMessageSettings := requireBrandingWrite
+	msgRead := func(h http.HandlerFunc) http.Handler {
+		return authenticate(requireShopActive(requireWorkOrdersRead(h)))
+	}
+	msgWrite := func(h http.HandlerFunc) http.Handler {
+		return authenticate(requireCSRF(requireShopActive(requireWorkOrdersRead(h))))
+	}
+	mux.Handle("GET /api/v1/organization/message-settings", msgRead(notifHandler.GetMessageSettings))
+	mux.Handle("PUT /api/v1/organization/message-settings", authenticate(requireCSRF(requireShopActive(requireMessageSettings(http.HandlerFunc(notifHandler.SaveMessageSettings))))))
+	mux.Handle("GET /api/v1/organization/messages", msgRead(notifHandler.ListMessages))
+	mux.Handle("POST /api/v1/organization/messages/{id}/prepare", msgWrite(notifHandler.PrepareMessage))
+	mux.Handle("POST /api/v1/organization/messages/{id}/send", msgWrite(notifHandler.SendMessage))
+	mux.Handle("POST /api/v1/organization/messages/{id}/skip", msgWrite(notifHandler.SkipMessage))
 	mux.Handle("GET /api/v1/organization/notifications", authenticate(requireShopActive(http.HandlerFunc(notifHandler.ListNotifications))))
 	mux.Handle("POST /api/v1/organization/notifications/{id}/retry", authenticate(requireCSRF(requireShopActive(http.HandlerFunc(notifHandler.RetryNotification)))))
 
@@ -285,7 +358,10 @@ func NewRouterWithDeps(deps Dependencies) http.Handler {
 	// Authenticated Shop Work Orders, Inspections, Quotations, Payments, Handover, Attachments & Tracking Link endpoints
 	mux.Handle("GET /api/v1/work-orders", authenticate(requireShopActive(requireWorkOrdersRead(http.HandlerFunc(woHandler.ListWorkOrders)))))
 	mux.Handle("POST /api/v1/work-orders", authenticate(requireCSRF(requireShopActive(requireWorkOrdersCreate(http.HandlerFunc(woHandler.CreateWorkOrder))))))
+	mux.Handle("GET /api/v1/work-orders/cancel-requests", authenticate(requireShopActive(requireWorkOrdersRead(http.HandlerFunc(woHandler.ListCancelRequests)))))
 	mux.Handle("GET /api/v1/work-orders/{id}", authenticate(requireShopActive(requireWorkOrdersRead(http.HandlerFunc(woHandler.GetWorkOrder)))))
+	mux.Handle("GET /api/v1/work-orders/{id}/cancel-request", authenticate(requireShopActive(requireWorkOrdersRead(http.HandlerFunc(woHandler.GetCancelRequest)))))
+	mux.Handle("POST /api/v1/work-orders/{id}/cancel-request/resolve", authenticate(requireCSRF(requireShopActive(requireWorkOrdersRead(http.HandlerFunc(woHandler.ResolveCancelRequest))))))
 	mux.Handle("POST /api/v1/work-orders/{id}/transitions", authenticate(requireCSRF(requireShopActive(requireWorkOrdersRead(http.HandlerFunc(woHandler.TransitionWorkOrder))))))
 	mux.Handle("POST /api/v1/work-orders/{id}/inspections", authenticate(requireCSRF(requireShopActive(requireWorkOrdersInspect(http.HandlerFunc(woHandler.CreateInspection))))))
 	mux.Handle("POST /api/v1/work-orders/{id}/quotations", authenticate(requireCSRF(requireShopActive(requireQuotationsCreate(http.HandlerFunc(woHandler.CreateQuotation))))))
@@ -303,7 +379,45 @@ func NewRouterWithDeps(deps Dependencies) http.Handler {
 	mux.Handle("GET /api/v1/public/track/{token}", publicTrackLimiter.Middleware(http.HandlerFunc(trackHandler.GetPublicTracking)))
 	mux.Handle("POST /api/v1/public/track/{token}/quotations/{quotationId}/decision", publicTrackLimiter.Middleware(http.HandlerFunc(trackHandler.SubmitPublicQuotationDecision)))
 
+	// Meta WhatsApp webhook (authenticated by verify token / X-Hub-Signature-256, not by session)
+	mux.Handle("GET /api/v1/webhooks/whatsapp", http.HandlerFunc(deps.WhatsAppWebhook.Verify))
+	mux.Handle("POST /api/v1/webhooks/whatsapp", http.HandlerFunc(deps.WhatsAppWebhook.Receive))
+
 	// Authenticated Tevvit Super Admin Platform Control Plane endpoints (separate platform_admin audience)
+	// HQ administration: admin roster (never below one active admin) and the global audit log.
+	requirePlatformAdminsManage := authtransport.RequirePermission(authdomain.PermPlatformAdminsManage)
+	requirePlatformAuditRead := authtransport.RequirePermission(authdomain.PermPlatformAuditLogsRead)
+	adminHandler := platformAdminHandler{auth: authSvc, audit: deps.PlatformAuditLogs}
+	adminRead := func(perm func(http.Handler) http.Handler, h http.HandlerFunc) http.Handler {
+		return authenticate(requirePlatformProtected(perm(h)))
+	}
+	adminWrite := func(h http.HandlerFunc) http.Handler {
+		return authenticate(requireCSRF(requirePlatformProtected(requirePlatformAdminsManage(h))))
+	}
+	mux.Handle("GET /api/v1/platform/admins", adminRead(requirePlatformAdminsManage, adminHandler.List))
+	mux.Handle("POST /api/v1/platform/admins", adminWrite(adminHandler.Invite))
+	mux.Handle("POST /api/v1/platform/admins/{user_id}/deactivate", adminWrite(adminHandler.setActive(false)))
+	mux.Handle("POST /api/v1/platform/admins/{user_id}/reactivate", adminWrite(adminHandler.setActive(true)))
+	mux.Handle("POST /api/v1/platform/admins/{user_id}/reset-mfa", adminWrite(adminHandler.ResetMFA))
+	mux.Handle("GET /api/v1/platform/audit-logs", adminRead(requirePlatformAuditRead, adminHandler.AuditLogs))
+	mux.Handle("GET /api/v1/platform/audit-logs/actions", adminRead(requirePlatformAuditRead, adminHandler.AuditActions))
+
+	// HQ operations: overview, all invoices, system health and announcements to shops.
+	opsHandler := platformOpsHandler{store: deps.PlatformOps, audit: deps.PlatformAuditWriter, system: deps.System}
+	opsRead := func(perm func(http.Handler) http.Handler, h http.HandlerFunc) http.Handler {
+		return authenticate(requirePlatformProtected(perm(h)))
+	}
+	opsWrite := func(h http.HandlerFunc) http.Handler {
+		return authenticate(requireCSRF(requirePlatformProtected(requirePlatformOrgManage(h))))
+	}
+	mux.Handle("GET /api/v1/platform/overview", opsRead(requirePlatformOrgManage, opsHandler.Overview))
+	mux.Handle("GET /api/v1/platform/invoices", opsRead(requirePlatformSubManage, opsHandler.Invoices))
+	mux.Handle("GET /api/v1/platform/system-health", opsRead(requirePlatformOrgManage, opsHandler.Health))
+	mux.Handle("GET /api/v1/platform/announcements", opsRead(requirePlatformOrgManage, opsHandler.ListAnnouncements))
+	mux.Handle("POST /api/v1/platform/announcements", opsWrite(opsHandler.CreateAnnouncement))
+	mux.Handle("POST /api/v1/platform/announcements/{id}/end", opsWrite(opsHandler.EndAnnouncement))
+	mux.Handle("GET /api/v1/announcements", authenticate(http.HandlerFunc(opsHandler.ShopAnnouncements)))
+
 	mux.Handle("GET /api/v1/platform/organizations", authenticate(requirePlatformProtected(requirePlatformOrgManage(http.HandlerFunc(orgHandler.ListPlatformOrganizations)))))
 	mux.Handle("POST /api/v1/platform/organizations", authenticate(requireCSRF(requirePlatformProtected(requirePlatformOrgManage(http.HandlerFunc(orgHandler.OnboardPlatformOrganization))))))
 	mux.Handle("GET /api/v1/platform/organizations/{id}", authenticate(requirePlatformProtected(requirePlatformOrgManage(http.HandlerFunc(orgHandler.GetPlatformOrganizationDetail)))))
@@ -314,6 +428,21 @@ func NewRouterWithDeps(deps Dependencies) http.Handler {
 	mux.Handle("POST /api/v1/platform/organizations/{id}/reset-owner-password", authenticate(requireCSRF(requirePlatformProtected(requirePlatformOrgManage(http.HandlerFunc(orgHandler.ResetPlatformOrganizationOwnerPassword))))))
 	mux.Handle("GET /api/v1/platform/organizations/{id}/subscriptions", authenticate(requirePlatformProtected(requirePlatformSubManage(http.HandlerFunc(subHandler.ListPlatformOrganizationSubscriptions)))))
 	mux.Handle("POST /api/v1/platform/organizations/{id}/subscriptions", authenticate(requireCSRF(requirePlatformProtected(requirePlatformSubManage(http.HandlerFunc(subHandler.CreatePlatformOrganizationSubscription))))))
+	mux.Handle("GET /api/v1/platform/organizations/{id}/invoices", authenticate(requirePlatformProtected(requirePlatformSubManage(http.HandlerFunc(billingHandler.ListPlatformInvoices)))))
+	mux.Handle("GET /api/v1/platform/organizations/{id}/billing-records", authenticate(requirePlatformProtected(requirePlatformSubManage(http.HandlerFunc(billingHandler.ListLegacyBillingRecords)))))
+	mux.Handle("POST /api/v1/platform/organizations/{id}/billing-records", authenticate(requireCSRF(requirePlatformProtected(requirePlatformSubManage(http.HandlerFunc(billingHandler.CreateLegacyBillingRecord))))))
+	mux.Handle("POST /api/v1/platform/organizations/{id}/invoices", authenticate(requireCSRF(requirePlatformProtected(requirePlatformSubManage(http.HandlerFunc(billingHandler.CreatePlatformInvoice))))))
+	mux.Handle("POST /api/v1/platform/organizations/{id}/invoices/{invoice_id}/payments", authenticate(requireCSRF(requirePlatformProtected(requirePlatformSubManage(http.HandlerFunc(billingHandler.RecordPlatformPayment))))))
+	mux.Handle("POST /api/v1/platform/organizations/{id}/invoices/{invoice_id}/credit-notes", authenticate(requireCSRF(requirePlatformProtected(requirePlatformSubManage(http.HandlerFunc(billingHandler.CreateCreditNote))))))
+	mux.Handle("GET /api/v1/platform/invoices/{invoice_id}/pdf", authenticate(requirePlatformProtected(requirePlatformSubManage(http.HandlerFunc(billingHandler.PlatformInvoicePDF)))))
+	mux.Handle("GET /api/v1/platform/payment-submissions", authenticate(requirePlatformProtected(requirePlatformSubManage(http.HandlerFunc(billingHandler.ListPaymentSubmissions)))))
+	mux.Handle("POST /api/v1/platform/payment-submissions/{submission_id}/verify", authenticate(requireCSRF(requirePlatformProtected(requirePlatformSubManage(http.HandlerFunc(billingHandler.VerifyPaymentSubmission))))))
+	mux.Handle("POST /api/v1/platform/payment-submissions/{submission_id}/reject", authenticate(requireCSRF(requirePlatformProtected(requirePlatformSubManage(http.HandlerFunc(billingHandler.RejectPaymentSubmission))))))
+	mux.Handle("GET /api/v1/platform/billing/issuer-profile", authenticate(requirePlatformProtected(requirePlatformSubManage(http.HandlerFunc(billingHandler.GetIssuerProfile)))))
+	mux.Handle("PUT /api/v1/platform/billing/issuer-profile", authenticate(requireCSRF(requirePlatformProtected(requirePlatformSubManage(http.HandlerFunc(billingHandler.UpdateIssuerProfile))))))
+	mux.Handle("GET /api/v1/platform/billing/payment-instructions", authenticate(requirePlatformProtected(requirePlatformSubManage(http.HandlerFunc(billingHandler.ListPlatformPaymentInstructions)))))
+	mux.Handle("POST /api/v1/platform/billing/payment-instructions", authenticate(requireCSRF(requirePlatformProtected(requirePlatformSubManage(http.HandlerFunc(billingHandler.SavePlatformPaymentInstructions))))))
+	mux.Handle("GET /api/v1/platform/billing/summary", authenticate(requirePlatformProtected(requirePlatformSubManage(http.HandlerFunc(billingHandler.Summary)))))
 
 	// Authenticated Product Tour endpoints wired to JWT/session identity
 	tourRepo := deps.ProductTourRepo

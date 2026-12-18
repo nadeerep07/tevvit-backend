@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Tevvit Service Operations Management Platform API
-  version: 1.2.0
+  version: 1.4.0
   description: >-
     Authoritative REST API contract (/api/v1) for Tevvit Shop Web, Owner Admin,
     Tevvit Super Admin, and Flutter Android/iOS applications.
@@ -38,6 +38,421 @@ tags:
     description: Role-based guided product tour progress persistence
 
 paths:
+  /api/v1/auth/recovery-config:
+    get:
+      tags: [Auth]
+      operationId: getAuthRecoveryConfig
+      summary: Read available password recovery configuration
+      security: []
+      responses:
+        '200':
+          description: Recovery mode and user guidance
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuthRecoveryConfigResponse'
+
+  /api/v1/auth/forgot-password:
+    post:
+      tags: [Auth]
+      operationId: forgotPassword
+      summary: Request an email password reset without revealing account existence
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ForgotPasswordRequest'
+      responses:
+        '200':
+          description: Generic accepted response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ForgotPasswordResponse'
+        '400':
+          $ref: '#/components/responses/Error'
+        '429':
+          $ref: '#/components/responses/Error'
+
+  /api/v1/auth/reset-password:
+    post:
+      tags: [Auth]
+      operationId: resetPassword
+      summary: Consume a one-time password reset token
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ResetPasswordRequest'
+      responses:
+        '200':
+          description: Password reset and sessions revoked
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ResetPasswordResponse'
+        '400':
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Error'
+        '429':
+          $ref: '#/components/responses/Error'
+
+  /api/v1/auth/logout-other:
+    post:
+      tags: [Auth]
+      operationId: logoutOtherSessions
+      summary: Revoke every other session for the authenticated user
+      description: Requires authentication; cookie-backed clients must include the double-submit CSRF token. Stateless Bearer clients are exempt.
+      responses:
+        '204':
+          description: Other sessions revoked
+        '401':
+          $ref: '#/components/responses/Error'
+
+  /api/v1/organization/staff/{user_id}/reset-password:
+    post:
+      tags: [Organizations]
+      operationId: resetOrganizationStaffPassword
+      summary: Issue a one-time temporary password for a staff member
+      description: Requires an active shop session and Owner or Manager role. Managers cannot reset Owners.
+      parameters:
+        - name: user_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ResetStaffPasswordRequest'
+      responses:
+        '200':
+          description: A one-time temporary password (shown only in this response); target sessions are revoked and the next login requires a password change.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ResetStaffPasswordResponse'
+        '400':
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+
+  /api/v1/organization/message-settings:
+    get:
+      tags: [Notifications]
+      operationId: getMessageSettings
+      summary: Customer WhatsApp message settings per event (AUTO, ASK or OFF)
+      responses:
+        '200':
+          description: Settings for every event (defaults filled in)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MessageSettingsResponse'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+    put:
+      tags: [Notifications]
+      operationId: saveMessageSettings
+      summary: Save which customer messages are sent automatically, after asking, or never (owners and managers)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [settings]
+              properties:
+                settings:
+                  type: array
+                  items:
+                    $ref: '#/components/schemas/MessageSetting'
+      responses:
+        '200':
+          description: Saved settings
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MessageSettingsResponse'
+        '400':
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+
+  /api/v1/organization/messages:
+    get:
+      tags: [Notifications]
+      operationId: listCustomerMessages
+      summary: Customer messages, newest first (filter AWAITING_REVIEW for the to-send list)
+      parameters:
+        - { name: status, in: query, schema: { type: string, enum: [AWAITING_REVIEW, PENDING, SENT, SENT_MANUALLY, SKIPPED, FAILED] } }
+        - { name: work_order_id, in: query, schema: { type: string, format: uuid } }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 100 } }
+      responses:
+        '200':
+          description: Messages
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items, auto_send_available]
+                properties:
+                  items:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/CustomerMessage'
+                  auto_send_available: { type: boolean }
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+
+  /api/v1/organization/messages/{id}/prepare:
+    post:
+      tags: [Notifications]
+      operationId: prepareCustomerMessage
+      summary: Final text (tracking link filled in once) and a wa.me link for a message awaiting review
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '200':
+          description: Prepared message
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CustomerMessageSendResult'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+        '409':
+          $ref: '#/components/responses/Error'
+
+  /api/v1/organization/messages/{id}/send:
+    post:
+      tags: [Notifications]
+      operationId: sendCustomerMessage
+      summary: Approve a message (optionally edited). Queued for WhatsApp Business when connected, otherwise recorded as sent from the staff member's WhatsApp via whatsapp_url
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                text: { type: string, maxLength: 1000, description: "Staff edits; used only when sent from the phone." }
+                via:
+                  type: string
+                  enum: [automatic, phone]
+                  description: >-
+                    automatic sends the shop's Meta-approved wording through WhatsApp Business;
+                    phone records it as sent from the staff member's WhatsApp and returns whatsapp_url.
+                    Omitted: automatic when connected, otherwise phone.
+      responses:
+        '200':
+          description: Message approved
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CustomerMessageSendResult'
+        '400':
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+        '409':
+          $ref: '#/components/responses/Error'
+
+  /api/v1/organization/messages/{id}/skip:
+    post:
+      tags: [Notifications]
+      operationId: skipCustomerMessage
+      summary: Discard a message so it is never sent
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '200':
+          description: Message skipped
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [message]
+                properties:
+                  message:
+                    $ref: '#/components/schemas/CustomerMessage'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+        '409':
+          $ref: '#/components/responses/Error'
+
+  /api/v1/organization/notifications:
+    get:
+      tags: [Organizations]
+      operationId: listOrganizationNotifications
+      summary: List the active organization's notification outbox
+      description: Requires an authenticated shop audience with an active organization. The handler supports status and limit filters; invalid limits fall back to 50.
+      parameters:
+        - name: status
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: [PENDING, PROCESSING, SENT, DELIVERED, FAILED, DEAD_LETTER]
+        - name: limit
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+            default: 50
+      responses:
+        '200':
+          description: Notifications and failed item count
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OrganizationNotificationListResponse'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+
+  /api/v1/organization/notifications/{id}/retry:
+    post:
+      tags: [Organizations]
+      operationId: retryOrganizationNotification
+      summary: Retry a failed or dead-letter notification
+      description: Requires an authenticated shop audience with an active organization. Cookie-backed writes require the double-submit CSRF token. Only FAILED and DEAD_LETTER jobs can be retried.
+      parameters:
+        - $ref: '#/components/parameters/ResourceID'
+      responses:
+        '200':
+          description: Notification returned to pending delivery
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OrganizationNotification'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+        '409':
+          $ref: '#/components/responses/Error'
+
+  /api/v1/work-orders/{id}/attachments/confirm:
+    post:
+      tags: [WorkOrders]
+      operationId: confirmWorkOrderAttachment
+      summary: Confirm uploaded media metadata and persist the attachment
+      description: Requires an active shop session and work_orders:read permission. Cookie-backed writes require the double-submit CSRF token. The service verifies upload metadata and creates provider delivery URLs.
+      parameters:
+        - $ref: '#/components/parameters/ResourceID'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ConfirmAttachmentRequest'
+      responses:
+        '201':
+          description: Confirmed attachment
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WorkOrderAttachment'
+        '400':
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+
+  /api/v1/work-orders/{id}/attachments:
+    get:
+      tags: [WorkOrders]
+      operationId: listWorkOrderAttachments
+      summary: List active attachments for a work order
+      parameters:
+        - $ref: '#/components/parameters/ResourceID'
+      responses:
+        '200':
+          description: Attachment list
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WorkOrderAttachmentListResponse'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+
+  /api/v1/work-orders/{id}/attachments/{asset_id}:
+    delete:
+      tags: [WorkOrders]
+      operationId: deleteWorkOrderAttachment
+      summary: Soft-delete an attachment and request provider deletion
+      description: Requires an active shop session and work_orders:read permission. Cookie-backed writes require the double-submit CSRF token.
+      parameters:
+        - $ref: '#/components/parameters/ResourceID'
+        - name: asset_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '204':
+          description: Attachment deleted
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+
   /healthz:
     get:
       tags: [Health]
@@ -112,12 +527,103 @@ paths:
           content:
             application/json:
               schema:
+                oneOf:
+                  - $ref: '#/components/schemas/AuthResponse'
+                  - $ref: '#/components/schemas/MFAChallengeResponse'
+        '400':
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Error'
+        '429':
+          $ref: '#/components/responses/Error'
+
+  /api/v1/auth/mfa/verify:
+    post:
+      tags: [Auth]
+      operationId: verifyMfa
+      summary: Second sign-in step for HQ admins (6-digit authenticator code or single-use recovery code)
+      description: A recovery code signs out the admin's other sessions. Five wrong codes invalidate the challenge.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/MFACodeRequest'
+      responses:
+        '200':
+          description: Session established
+          content:
+            application/json:
+              schema:
                 $ref: '#/components/schemas/AuthResponse'
         '400':
           $ref: '#/components/responses/Error'
         '401':
           $ref: '#/components/responses/Error'
         '429':
+          $ref: '#/components/responses/Error'
+        '503':
+          $ref: '#/components/responses/Error'
+
+  /api/v1/auth/mfa/totp/enroll:
+    post:
+      tags: [Auth]
+      operationId: enrollTotp
+      summary: Create the authenticator secret and 10 recovery codes (shown once) during first HQ sign-in
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/MFACodeRequest'
+      responses:
+        '200':
+          description: Enrollment material, never returned again
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MFAEnrollmentResponse'
+        '400':
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Error'
+        '409':
+          $ref: '#/components/responses/Error'
+        '429':
+          $ref: '#/components/responses/Error'
+        '503':
+          $ref: '#/components/responses/Error'
+
+  /api/v1/auth/mfa/totp/confirm:
+    post:
+      tags: [Auth]
+      operationId: confirmTotp
+      summary: Confirm the first authenticator code, enable two-step sign-in and establish the session
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/MFACodeRequest'
+      responses:
+        '200':
+          description: Two-step sign-in enabled and session established
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuthResponse'
+        '400':
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Error'
+        '409':
+          $ref: '#/components/responses/Error'
+        '429':
+          $ref: '#/components/responses/Error'
+        '503':
           $ref: '#/components/responses/Error'
 
   /api/v1/auth/refresh:
@@ -514,6 +1020,9 @@ paths:
       tags: [Customers]
       operationId: listCustomers
       summary: Search and list customers for the active organization
+      description: >-
+        q matches name, email or phone. A phone may be typed in any format (spaces, dashes,
+        leading 0, +971 or 00971); 3–4 digits match the end of the number.
       parameters:
         - $ref: '#/components/parameters/SearchQuery'
         - name: phone
@@ -616,6 +1125,9 @@ paths:
       tags: [WorkOrders]
       operationId: listWorkOrders
       summary: List work orders for the active organization
+      description: >-
+        q matches reference, item, brand, model, serial, issue, and the customer's name or phone
+        (any format; 3–4 digits match the end of the number).
       parameters:
         - name: status
           in: query
@@ -682,6 +1194,68 @@ paths:
         '409':
           $ref: '#/components/responses/Error'
 
+  /api/v1/work-orders/cancel-requests:
+    get:
+      tags: [WorkOrders]
+      operationId: listCancelRequests
+      summary: Customers who tapped "Cancel booking" on WhatsApp and are waiting for staff
+      responses:
+        '200':
+          description: Open cancel requests for orders that can still be cancelled, newest first
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items: { $ref: '#/components/schemas/CancelRequest' }
+  /api/v1/work-orders/{id}/cancel-request:
+    get:
+      tags: [WorkOrders]
+      operationId: getCancelRequest
+      summary: The order's open cancel request, or null
+      parameters:
+        - $ref: '#/components/parameters/ResourceID'
+      responses:
+        '200':
+          description: Open request or null
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  cancel_request:
+                    allOf: [{ $ref: '#/components/schemas/CancelRequest' }]
+                    nullable: true
+  /api/v1/work-orders/{id}/cancel-request/resolve:
+    post:
+      tags: [WorkOrders]
+      operationId: resolveCancelRequest
+      summary: Staff decide on a customer's cancel request (CANCEL cancels the order, KEEP keeps it)
+      parameters:
+        - $ref: '#/components/parameters/ResourceID'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [decision]
+              properties:
+                decision: { type: string, enum: [CANCEL, KEEP] }
+      responses:
+        '200':
+          description: The work order after the decision
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WorkOrder'
+        '404':
+          $ref: '#/components/responses/Error'
+        '409':
+          $ref: '#/components/responses/Error'
   /api/v1/work-orders/{id}:
     get:
       tags: [WorkOrders]
@@ -895,11 +1469,65 @@ paths:
         '409':
           $ref: '#/components/responses/Error'
 
+  /api/v1/organization/logo/presign:
+    post:
+      tags: [Organizations]
+      operationId: presignOrganizationLogo
+      summary: Issue a signed direct-upload grant for the organization logo (public delivery)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/LogoPresignRequest'
+      responses:
+        '201':
+          description: Signed upload instructions issued
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PresignAttachmentResponse'
+        '400':
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '503':
+          $ref: '#/components/responses/Error'
+
+  /api/v1/organization/logo/confirm:
+    post:
+      tags: [Organizations]
+      operationId: confirmOrganizationLogo
+      summary: Verify an uploaded logo and return its public URL (does not save it)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/LogoConfirmRequest'
+      responses:
+        '200':
+          description: Upload verified
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LogoConfirmResponse'
+        '400':
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '503':
+          $ref: '#/components/responses/Error'
+
   /api/v1/work-orders/{id}/attachments/presign:
     post:
       tags: [WorkOrders]
       operationId: presignWorkOrderAttachment
-      summary: Generate a tenant-scoped presigned S3 upload URL for a work order attachment
+      summary: Issue a signed direct-upload grant (Cloudinary, type=authenticated) for a work order photo
       parameters:
         - $ref: '#/components/parameters/ResourceID'
         - $ref: '#/components/parameters/IdempotencyKey'
@@ -924,6 +1552,345 @@ paths:
           $ref: '#/components/responses/Error'
         '404':
           $ref: '#/components/responses/Error'
+
+  /api/v1/platform/admins:
+    get:
+      tags: [Platform]
+      operationId: listPlatformAdmins
+      summary: List HQ administrators (active first) with two-step sign-in status and last sign-in
+      responses:
+        '200':
+          description: Administrator roster
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [admins]
+                properties:
+                  admins:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/PlatformAdminSummary'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+    post:
+      tags: [Platform]
+      operationId: invitePlatformAdmin
+      summary: Create an HQ administrator with a one-time temporary password (shown once; must be changed and MFA set up at first sign-in)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email, full_name]
+              properties:
+                email: { type: string, format: email }
+                full_name: { type: string, maxLength: 120 }
+      responses:
+        '201':
+          description: Administrator created
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [admin, temporary_password]
+                properties:
+                  admin:
+                    $ref: '#/components/schemas/PlatformAdminSummary'
+                  temporary_password: { type: string }
+        '400':
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '409':
+          $ref: '#/components/responses/Error'
+
+  /api/v1/platform/admins/{user_id}/deactivate:
+    post:
+      tags: [Platform]
+      operationId: deactivatePlatformAdmin
+      summary: Remove an administrator's HQ access and sign them out (refused for yourself and for the last active admin)
+      parameters:
+        - name: user_id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [reason]
+              properties:
+                reason: { type: string }
+      responses:
+        '200':
+          description: Administrator deactivated
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PlatformAdminResponse'
+        '400':
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+        '409':
+          $ref: '#/components/responses/Error'
+
+  /api/v1/platform/admins/{user_id}/reactivate:
+    post:
+      tags: [Platform]
+      operationId: reactivatePlatformAdmin
+      summary: Restore an administrator's HQ access
+      parameters:
+        - name: user_id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '200':
+          description: Administrator reactivated
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PlatformAdminResponse'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+
+  /api/v1/platform/admins/{user_id}/reset-mfa:
+    post:
+      tags: [Platform]
+      operationId: resetPlatformAdminMfa
+      summary: Remove another administrator's authenticator (lost phone); they set it up again at next sign-in
+      parameters:
+        - name: user_id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '204':
+          description: Two-step sign-in reset and sessions revoked
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+        '503':
+          $ref: '#/components/responses/Error'
+
+  /api/v1/platform/audit-logs:
+    get:
+      tags: [Platform]
+      operationId: listPlatformAuditLogs
+      summary: Global audit log across all organizations, newest first
+      parameters:
+        - { name: action, in: query, schema: { type: string } }
+        - { name: actor_email, in: query, description: Case-insensitive substring, schema: { type: string } }
+        - { name: organization_id, in: query, schema: { type: string, format: uuid } }
+        - { name: resource_id, in: query, schema: { type: string } }
+        - { name: result, in: query, schema: { type: string, enum: [SUCCESS, FAILURE] } }
+        - { name: from, in: query, description: YYYY-MM-DD or RFC 3339 (inclusive), schema: { type: string } }
+        - { name: to, in: query, description: YYYY-MM-DD (inclusive day) or RFC 3339 (exclusive), schema: { type: string } }
+        - $ref: '#/components/parameters/Cursor'
+        - $ref: '#/components/parameters/Limit'
+      responses:
+        '200':
+          description: One page of audit entries
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/PlatformAuditLogEntry'
+                  next_cursor: { type: string }
+        '400':
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+
+  /api/v1/platform/audit-logs/actions:
+    get:
+      tags: [Platform]
+      operationId: listPlatformAuditActions
+      summary: Distinct audit actions recorded so far (for filter menus)
+      responses:
+        '200':
+          description: Action names
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [actions]
+                properties:
+                  actions:
+                    type: array
+                    items: { type: string }
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+
+  /api/v1/platform/overview:
+    get:
+      tags: [Platform]
+      operationId: getPlatformOverview
+      summary: HQ home page - shop counts, monthly recurring value and receivables per currency, items needing attention
+      responses:
+        '200':
+          description: Overview
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PlatformOverview' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '503': { $ref: '#/components/responses/Error' }
+
+  /api/v1/platform/invoices:
+    get:
+      tags: [Platform]
+      operationId: listAllPlatformInvoices
+      summary: Invoices across all shops, newest first
+      parameters:
+        - { name: status, in: query, schema: { type: string, enum: [OPEN, OVERDUE, ISSUED, PARTIALLY_PAID, PAID, CREDITED, VOID] } }
+        - { name: organization_id, in: query, schema: { type: string, format: uuid } }
+        - { name: q, in: query, description: Invoice number or business name, schema: { type: string, maxLength: 100 } }
+        - { name: cursor, in: query, schema: { type: string } }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 200 } }
+      responses:
+        '200':
+          description: Invoice page
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items, next_cursor]
+                properties:
+                  items: { type: array, items: { $ref: '#/components/schemas/PlatformInvoiceRow' } }
+                  next_cursor: { type: string }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+
+  /api/v1/platform/system-health:
+    get:
+      tags: [Platform]
+      operationId: getPlatformSystemHealth
+      summary: Database, migrations, message queues across shops, and configured providers (no secrets)
+      responses:
+        '200':
+          description: Health
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [health, system]
+                properties:
+                  health: { type: object, additionalProperties: true }
+                  system: { type: object, additionalProperties: true }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+
+  /api/v1/platform/announcements:
+    get:
+      tags: [Platform]
+      operationId: listPlatformAnnouncements
+      summary: HQ announcements (live and scheduled; include_ended=true adds past ones)
+      parameters:
+        - { name: include_ended, in: query, schema: { type: boolean } }
+      responses:
+        '200':
+          description: Announcements
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items: { type: array, items: { $ref: '#/components/schemas/Announcement' } }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+    post:
+      tags: [Platform]
+      operationId: createPlatformAnnouncement
+      summary: Publish a banner to all shops or one shop (audited)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [title]
+              properties:
+                title: { type: string, maxLength: 120 }
+                body: { type: string, maxLength: 1000 }
+                severity: { type: string, enum: [INFO, WARNING, CRITICAL] }
+                organization_id: { type: string, format: uuid, description: Omit for all shops }
+                starts_at: { type: string, format: date-time }
+                ends_at: { type: string, format: date-time }
+      responses:
+        '201':
+          description: Published
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Announcement' }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+
+  /api/v1/platform/announcements/{id}/end:
+    post:
+      tags: [Platform]
+      operationId: endPlatformAnnouncement
+      summary: Take an announcement down now (audited)
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '200':
+          description: Ended
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Announcement' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+
+  /api/v1/announcements:
+    get:
+      tags: [Organization]
+      operationId: listShopAnnouncements
+      summary: Live HQ announcements for the signed-in shop user (also while suspended)
+      responses:
+        '200':
+          description: Live announcements, most severe first
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items: { type: array, items: { $ref: '#/components/schemas/Announcement' } }
+        '401': { $ref: '#/components/responses/Error' }
 
   /api/v1/platform/organizations:
     get:
@@ -1337,6 +2304,341 @@ paths:
         '409':
           $ref: '#/components/responses/Error'
 
+  /api/v1/organization/billing/invoices:
+    get:
+      tags: [Organizations]
+      operationId: listOrganizationSaasInvoices
+      summary: List the active organization's SaaS invoices and balances
+      description: Requires subscription:view. Invoices are not received revenue; only confirmed payments represent funds received.
+      parameters:
+        - $ref: '#/components/parameters/Limit'
+      responses:
+        '200':
+          description: Organization SaaS billing history
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SaasInvoiceListResponse' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+  /api/v1/organization/billing/payment-instructions:
+    get:
+      tags: [Organizations]
+      operationId: listOrganizationSaasPaymentInstructions
+      summary: List global and organization-specific manual payment instructions
+      responses:
+        '200':
+          description: Authenticated payment instructions
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PaymentInstructionListResponse' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+  /api/v1/organization/billing/invoices/{invoice_id}/pdf:
+    get:
+      tags: [Organizations]
+      operationId: getOrganizationSaasInvoicePdf
+      summary: Download a private organization SaaS invoice PDF
+      parameters:
+        - name: invoice_id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '200':
+          description: Invoice PDF built from the immutable issuer and invoice snapshots
+          content: { application/pdf: { schema: { type: string, format: binary } } }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+  /api/v1/organization/billing/invoices/{invoice_id}/payment-reports:
+    post:
+      tags: [Organizations]
+      operationId: reportSaasInvoicePayment
+      summary: Report an external payment for admin verification
+      description: Reporting a payment never changes the invoice balance or marks the invoice paid.
+      parameters:
+        - name: invoice_id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ReportSaasPaymentRequest' }
+      responses:
+        '201':
+          description: Payment report awaiting verification
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SaasPaymentSubmission' }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+
+  /api/v1/platform/organizations/{id}/invoices:
+    get:
+      tags: [Platform]
+      operationId: listPlatformSaasInvoices
+      summary: List an organization's SaaS invoices
+      parameters:
+        - $ref: '#/components/parameters/ResourceID'
+        - $ref: '#/components/parameters/Limit'
+      responses:
+        '200':
+          description: SaaS invoice list
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SaasInvoiceListResponse' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+    post:
+      tags: [Platform]
+      operationId: issuePlatformSaasInvoice
+      summary: Issue a recurring, setup-fee, or manual SaaS invoice
+      description: Recurring and setup-fee invoices derive their prices from the selected current agreement. Invoices and line items are immutable after issue.
+      parameters:
+        - $ref: '#/components/parameters/ResourceID'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/IssueSaasInvoiceRequest' }
+      responses:
+        '201':
+          description: Invoice issued
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SaasInvoice' }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+  /api/v1/platform/organizations/{id}/invoices/{invoice_id}/payments:
+    post:
+      tags: [Platform]
+      operationId: recordConfirmedSaasPayment
+      summary: Record a confirmed manual external payment and allocate it atomically
+      parameters:
+        - $ref: '#/components/parameters/ResourceID'
+        - name: invoice_id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ConfirmSaasPaymentRequest' }
+      responses:
+        '201':
+          description: Confirmed payment and updated invoice
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ConfirmedSaasPaymentResponse' }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+  /api/v1/platform/organizations/{id}/invoices/{invoice_id}/credit-notes:
+    post:
+      tags: [Platform]
+      operationId: createSaasCreditNote
+      summary: Issue an audited credit note against an outstanding invoice balance
+      parameters:
+        - $ref: '#/components/parameters/ResourceID'
+        - name: invoice_id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CreateSaasCreditNoteRequest' }
+      responses:
+        '201':
+          description: Credit note issued and invoice balance updated
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SaasCreditNoteResponse' }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+  /api/v1/platform/invoices/{invoice_id}/pdf:
+    get:
+      tags: [Platform]
+      operationId: getPlatformSaasInvoicePdf
+      summary: Download a private SaaS invoice PDF
+      parameters:
+        - name: invoice_id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '200':
+          description: Invoice PDF
+          content: { application/pdf: { schema: { type: string, format: binary } } }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+  /api/v1/platform/payment-submissions:
+    get:
+      tags: [Platform]
+      operationId: listSaasPaymentSubmissions
+      summary: List owner-reported SaaS payments for verification
+      parameters:
+        - name: status
+          in: query
+          schema: { $ref: '#/components/schemas/SaasPaymentSubmissionStatus' }
+        - $ref: '#/components/parameters/Limit'
+      responses:
+        '200':
+          description: Payment submissions
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SaasPaymentSubmissionListResponse' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+  /api/v1/platform/payment-submissions/{submission_id}/verify:
+    post:
+      tags: [Platform]
+      operationId: verifySaasPaymentSubmission
+      summary: Atomically confirm a reported external payment and issue its receipt
+      parameters:
+        - name: submission_id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ConfirmSaasPaymentRequest' }
+      responses:
+        '200':
+          description: Confirmed payment and updated invoice
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ConfirmedSaasPaymentResponse' }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+  /api/v1/platform/payment-submissions/{submission_id}/reject:
+    post:
+      tags: [Platform]
+      operationId: rejectSaasPaymentSubmission
+      summary: Reject a reported SaaS payment with an audited reason
+      parameters:
+        - name: submission_id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/RejectSaasPaymentRequest' }
+      responses:
+        '200':
+          description: Rejected payment report
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SaasPaymentSubmission' }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+  /api/v1/platform/billing/issuer-profile:
+    get:
+      tags: [Platform]
+      operationId: getSaasBillingIssuerProfile
+      summary: Read the active configurable SaaS invoice issuer profile
+      responses:
+        '200':
+          description: Issuer profile
+          content: { application/json: { schema: { $ref: '#/components/schemas/BillingIssuerProfile' } } }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+    put:
+      tags: [Platform]
+      operationId: updateSaasBillingIssuerProfile
+      summary: Save truthful issuer details for future invoices
+      description: Issued invoices retain their immutable issuer snapshot. No company registration or tax identifier is inferred.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/UpdateBillingIssuerProfileRequest' }
+      responses:
+        '200':
+          description: Updated issuer profile
+          content: { application/json: { schema: { $ref: '#/components/schemas/BillingIssuerProfile' } } }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+  /api/v1/platform/billing/payment-instructions:
+    get:
+      tags: [Platform]
+      operationId: listSaasPaymentInstructions
+      summary: List global manual payment instructions
+      responses:
+        '200':
+          description: Global instructions
+          content: { application/json: { schema: { $ref: '#/components/schemas/PaymentInstructionListResponse' } } }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+    post:
+      tags: [Platform]
+      operationId: saveSaasPaymentInstructions
+      summary: Create or update external payment instructions
+      description: Accepts only actual founder-supplied banking details; no sample bank account is generated.
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: '#/components/schemas/PaymentInstruction' } } }
+      responses:
+        '201':
+          description: Saved payment instruction method
+          content: { application/json: { schema: { $ref: '#/components/schemas/PaymentInstruction' } } }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+  /api/v1/platform/billing/summary:
+    get:
+      tags: [Platform]
+      operationId: getSaasBillingSummary
+      summary: Report currency-separated invoices and settlement-currency collections
+      parameters:
+        - name: from
+          in: query
+          required: true
+          schema: { type: string, format: date-time }
+        - name: to
+          in: query
+          required: true
+          schema: { type: string, format: date-time }
+      responses:
+        '200':
+          description: Invoiced/outstanding/credited use invoice currency; confirmed collected uses actual settlement currency. No cross-currency totals are combined.
+          content: { application/json: { schema: { $ref: '#/components/schemas/SaasBillingSummaryResponse' } } }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+
   /api/v1/platform/app-versions:
     get:
       tags: [Platform]
@@ -1390,17 +2692,55 @@ paths:
       operationId: verifyWhatsAppWebhook
       summary: Meta WhatsApp webhook challenge verification
       security: []
+      parameters:
+        - name: hub.mode
+          in: query
+          required: true
+          schema: { type: string, enum: [subscribe] }
+        - name: hub.verify_token
+          in: query
+          required: true
+          schema: { type: string }
+        - name: hub.challenge
+          in: query
+          required: true
+          schema: { type: string }
       responses:
         '200':
           description: Challenge echoed
+          content:
+            text/plain:
+              schema: { type: string }
+        '403':
+          description: Verify token mismatch
+        '503':
+          description: Webhook credentials are not configured
     post:
       tags: [Webhooks]
       operationId: receiveWhatsAppWebhook
       summary: Receive HMAC-signed Meta WhatsApp delivery and quick-reply events
       security: []
+      parameters:
+        - name: X-Hub-Signature-256
+          in: header
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object }
       responses:
         '200':
           description: Webhook acknowledged
+        '400':
+          description: Malformed payload
+        '401':
+          description: Invalid signature
+        '413':
+          description: Payload too large
+        '503':
+          description: Not configured or temporarily unable to process; Meta redelivers
 
   /api/v1/product-tours/progress:
     get:
@@ -1516,6 +2856,157 @@ components:
             $ref: '#/components/schemas/ErrorResponse'
 
   schemas:
+    PlatformOverview:
+      type: object
+      additionalProperties: true
+      required: [organizations, mrr, receivables, payment_reports_pending, generated_at]
+      properties:
+        organizations: { type: object, additionalProperties: { type: integer } }
+        subscription_status: { type: array, items: { type: object, additionalProperties: true } }
+        mrr: { type: array, items: { type: object, additionalProperties: true } }
+        receivables: { type: array, items: { type: object, additionalProperties: true } }
+        payment_reports_pending: { type: integer }
+        ending_soon: { type: array, items: { type: object, additionalProperties: true } }
+        needs_attention: { type: array, items: { type: object, additionalProperties: true } }
+        recent_organizations: { type: array, items: { type: object, additionalProperties: true } }
+        top_shops: { type: array, items: { type: object, additionalProperties: true } }
+        generated_at: { type: string, format: date-time }
+    PlatformInvoiceRow:
+      type: object
+      required: [id, invoice_number, organization_id, business_name, currency, total_minor, balance_due_minor, status, overdue, created_at]
+      properties:
+        id: { type: string, format: uuid }
+        invoice_number: { type: string }
+        organization_id: { type: string, format: uuid }
+        business_name: { type: string }
+        invoice_type: { type: string }
+        currency: { type: string }
+        total_minor: { type: integer, format: int64 }
+        paid_minor: { type: integer, format: int64 }
+        credited_minor: { type: integer, format: int64 }
+        balance_due_minor: { type: integer, format: int64 }
+        status: { type: string }
+        overdue: { type: boolean }
+        issued_at: { type: string, format: date-time }
+        due_at: { type: string, format: date-time }
+        created_at: { type: string, format: date-time }
+    Announcement:
+      type: object
+      required: [id, title, body, severity, starts_at, created_at, live]
+      properties:
+        id: { type: string, format: uuid }
+        title: { type: string }
+        body: { type: string }
+        severity: { type: string, enum: [INFO, WARNING, CRITICAL] }
+        organization_id: { type: string, format: uuid }
+        business_name: { type: string }
+        starts_at: { type: string, format: date-time }
+        ends_at: { type: string, format: date-time }
+        created_at: { type: string, format: date-time }
+        ended_at: { type: string, format: date-time }
+        live: { type: boolean }
+    AuthRecoveryConfigResponse:
+      type: object
+      required: [email_recovery_enabled, recovery_mode, message]
+      properties:
+        email_recovery_enabled: { type: boolean }
+        recovery_mode: { type: string, enum: [email, admin_assisted] }
+        message: { type: string }
+
+    ForgotPasswordRequest:
+      type: object
+      required: [email]
+      properties:
+        email: { type: string, format: email }
+        audience: { type: string, enum: [shop, platform_admin] }
+
+    ForgotPasswordResponse:
+      type: object
+      required: [status, message]
+      properties:
+        status: { type: string, enum: [accepted] }
+        message: { type: string }
+
+    ResetPasswordRequest:
+      type: object
+      required: [token, new_password]
+      properties:
+        token: { type: string, minLength: 1 }
+        audience: { type: string, enum: [shop, platform_admin] }
+        new_password: { type: string, minLength: 12 }
+
+    ResetPasswordResponse:
+      type: object
+      required: [status, must_change_password]
+      properties:
+        status: { type: string, enum: [password_reset] }
+        must_change_password: { type: boolean, const: false }
+
+    ResetStaffPasswordRequest:
+      type: object
+      properties:
+        temporary_password: { type: string, minLength: 12, description: "Optional; server generates a one-time password when omitted." }
+
+    ResetStaffPasswordResponse:
+      type: object
+      required: [user_id, email, temporary_password, must_change_password]
+      properties:
+        user_id: { type: string, format: uuid }
+        email: { type: string, format: email }
+        temporary_password: { type: string }
+        must_change_password: { type: boolean, const: true }
+
+    OrganizationNotification:
+      type: object
+      required: [id, event_type, channel, recipient_e164, status, attempt_count, next_attempt_at, created_at, updated_at]
+      properties:
+        id: { type: string, format: uuid }
+        event_type: { type: string }
+        channel: { type: string, enum: [WHATSAPP, EMAIL, SMS, PUSH] }
+        work_order_id: { type: string, format: uuid, nullable: true }
+        work_order_reference_id: { type: string, nullable: true }
+        recipient_e164: { type: string }
+        status: { type: string, enum: [PENDING, PROCESSING, SENT, DELIVERED, FAILED, DEAD_LETTER] }
+        attempt_count: { type: integer, minimum: 0 }
+        last_error: { type: string, nullable: true }
+        next_attempt_at: { type: string, format: date-time }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+
+    OrganizationNotificationListResponse:
+      type: object
+      required: [items, failed_count, total]
+      properties:
+        items:
+          type: array
+          items: { $ref: '#/components/schemas/OrganizationNotification' }
+        failed_count: { type: integer, minimum: 0 }
+        total: { type: integer, minimum: 0 }
+
+    ConfirmAttachmentRequest:
+      type: object
+      required: [provider_asset_id, public_id, mime_type, bytes_size]
+      properties:
+        purpose: { type: string, default: WORK_ORDER_INTAKE }
+        provider: { type: string }
+        provider_asset_id: { type: string, minLength: 1 }
+        public_id: { type: string, minLength: 1 }
+        resource_type: { type: string }
+        mime_type: { type: string }
+        bytes_size: { type: integer, format: int64, minimum: 1 }
+        size_bytes: { type: integer, format: int64, minimum: 1, description: "Backward-compatible alias for bytes_size." }
+        version: { type: integer, format: int64, description: "The `version` field from Cloudinary's upload response. Required when the server uses Cloudinary." }
+        signature: { type: string, description: "The `signature` field from Cloudinary's upload response. The server verifies it with its API secret." }
+
+    WorkOrderAttachmentListResponse:
+      type: object
+      required: [items, total]
+      properties:
+        items:
+          type: array
+          items: { $ref: '#/components/schemas/WorkOrderAttachment' }
+        total: { type: integer, minimum: 0 }
+
     # -------------------------------------------------------------------------
     # Common & Infrastructure Schemas
     # -------------------------------------------------------------------------
@@ -1614,14 +3105,6 @@ components:
           type: string
           format: uuid
           description: Optional target organization when a user belongs to multiple organizations.
-        mfa_code:
-          type: string
-          minLength: 6
-          maxLength: 10
-          description: Optional TOTP/recovery code when MFA is enabled.
-        mfa_challenge_token:
-          type: string
-          description: Optional challenge token returned by an initial password step when MFA is required.
         device_name:
           type: string
           description: Optional client device label for session auditing.
@@ -1652,10 +3135,158 @@ components:
         refresh_token: { type: string, description: Returned for mobile clients; web uses HttpOnly cookie }
         expires_in_seconds: { type: integer }
         token_type: { type: string, example: Bearer }
-        mfa_required: { type: boolean }
-        mfa_challenge_token: { type: string, nullable: true }
         user:
           $ref: '#/components/schemas/MeResponse'
+
+    MessageSetting:
+      type: object
+      required: [event, mode]
+      properties:
+        event: { type: string, enum: [WORK_ORDER_RECEIVED, QUOTATION_READY, READY_FOR_COLLECTION, DELIVERED] }
+        mode: { type: string, enum: [AUTO, ASK, OFF], description: "AUTO waits like ASK until WhatsApp Business is connected." }
+        extra_note: { type: string, maxLength: 300, description: "Shop's own sentence added to the message (not used by automatic messages)." }
+        style:
+          type: string
+          enum: [en, en_short, ar]
+          default: en
+          description: Approved wording used when the message is sent automatically.
+
+    MessageSettingsResponse:
+      type: object
+      required: [settings, auto_send_available, max_extra_note]
+      properties:
+        settings:
+          type: array
+          items:
+            $ref: '#/components/schemas/MessageSetting'
+        auto_send_available: { type: boolean }
+        max_extra_note: { type: integer }
+        styles:
+          type: array
+          items: { type: string, enum: [en, en_short, ar] }
+        template_previews:
+          type: object
+          nullable: true
+          description: "Template kind (received, quote, extra_charge, ready, handed_over) → style → example."
+          additionalProperties:
+            type: object
+            additionalProperties:
+              type: object
+              properties:
+                text: { type: string }
+                buttons:
+                  type: array
+                  items: { type: string }
+
+    CustomerMessage:
+      type: object
+      required: [id, event, work_order_id, recipient_e164, text, status, created_at]
+      properties:
+        id: { type: string, format: uuid }
+        event: { type: string }
+        work_order_id: { type: string }
+        work_order_ref: { type: string }
+        customer_name: { type: string }
+        recipient_e164: { type: string }
+        text: { type: string, description: "May contain {tracking_link} until prepared or sent." }
+        status: { type: string }
+        created_at: { type: string, format: date-time }
+        reviewed_at: { type: string, format: date-time }
+        automatic_text:
+          type: string
+          description: What the customer receives if sent automatically (approved wording). Only while awaiting review and WhatsApp Business is connected.
+
+    CancelRequest:
+      type: object
+      required: [work_order_id, reference_id, requested_at, work_order_status]
+      properties:
+        work_order_id: { type: string, format: uuid }
+        reference_id: { type: string }
+        item_name: { type: string }
+        customer_name: { type: string }
+        work_order_status: { type: string }
+        requested_at: { type: string, format: date-time }
+        resolved_at: { type: string, format: date-time }
+        resolution: { type: string, enum: [CANCELLED, KEPT] }
+
+    CustomerMessageSendResult:
+      type: object
+      required: [message, delivery]
+      properties:
+        message:
+          $ref: '#/components/schemas/CustomerMessage'
+        delivery: { type: string, enum: [automatic, open_whatsapp] }
+        whatsapp_url: { type: string, description: "wa.me link that opens WhatsApp with the text filled in." }
+
+    PlatformAdminSummary:
+      type: object
+      required: [user_id, email, full_name, admin_role, is_active, mfa_enabled, must_change_password, created_at]
+      properties:
+        user_id: { type: string, format: uuid }
+        email: { type: string, format: email }
+        full_name: { type: string }
+        admin_role: { type: string }
+        is_active: { type: boolean }
+        mfa_enabled: { type: boolean }
+        must_change_password: { type: boolean }
+        last_sign_in_at: { type: string, format: date-time, nullable: true }
+        created_at: { type: string, format: date-time }
+
+    PlatformAdminResponse:
+      type: object
+      required: [admin]
+      properties:
+        admin:
+          $ref: '#/components/schemas/PlatformAdminSummary'
+
+    PlatformAuditLogEntry:
+      type: object
+      required: [id, action, result, created_at]
+      properties:
+        id: { type: string, format: uuid }
+        actor_user_id: { type: string }
+        actor_email: { type: string }
+        actor_audience: { type: string }
+        action: { type: string }
+        target_organization_id: { type: string }
+        target_resource_type: { type: string }
+        target_resource_id: { type: string }
+        reason: { type: string }
+        before: { type: object, additionalProperties: true }
+        after: { type: object, additionalProperties: true }
+        request_id: { type: string }
+        result: { type: string }
+        created_at: { type: string, format: date-time }
+
+    MFAChallengeResponse:
+      type: object
+      description: Returned by login for HQ admins instead of tokens. No session exists yet.
+      required: [mfa_required, mfa_enrollment_required, mfa_challenge_token, mfa_challenge_expires_at]
+      properties:
+        mfa_required: { type: boolean, description: "Enrolled: call /auth/mfa/verify." }
+        mfa_enrollment_required: { type: boolean, description: "Not enrolled: call /auth/mfa/totp/enroll then /confirm." }
+        mfa_challenge_token: { type: string, description: "Single-use, 5 minutes, at most 5 wrong codes." }
+        mfa_challenge_expires_at: { type: string, format: date-time }
+
+    MFACodeRequest:
+      type: object
+      required: [mfa_challenge_token]
+      properties:
+        mfa_challenge_token: { type: string }
+        code: { type: string, description: "6-digit authenticator code, or a recovery code (xxxxx-xxxxx) for /verify. Not used by /enroll." }
+        client_type: { type: string, enum: [web, mobile] }
+
+    MFAEnrollmentResponse:
+      type: object
+      required: [secret, otpauth_uri, recovery_codes]
+      properties:
+        secret: { type: string, description: "Base32 secret for manual entry." }
+        otpauth_uri: { type: string, description: "Render as a QR code for authenticator apps." }
+        recovery_codes:
+          type: array
+          minItems: 10
+          maxItems: 10
+          items: { type: string }
 
     OrganizationMembershipSummary:
       type: object
@@ -2010,6 +3641,9 @@ components:
         agreed_amount: { $ref: '#/components/schemas/Money' }
         customer_id: { type: string, format: uuid }
         customer_name: { type: string }
+        customer_phone:
+          type: string
+          description: Customer's E.164 number. Returned in list responses so staff can search by it.
         category_id: { type: string, format: uuid }
         item_name: { type: string }
         assigned_technician_id: { type: string, format: uuid, nullable: true }
@@ -2309,42 +3943,78 @@ components:
 
     PresignAttachmentRequest:
       type: object
-      required: [filename, mime_type, size_bytes]
+      required: [mime_type]
       properties:
-        filename: { type: string, minLength: 1, maxLength: 255 }
+        purpose: { type: string, default: WORK_ORDER_INTAKE }
+        file_name: { type: string, minLength: 1, maxLength: 255 }
+        filename: { type: string, minLength: 1, maxLength: 255, description: Backward-compatible filename alias. }
         mime_type: { type: string, example: image/jpeg }
-        size_bytes: { type: integer, format: int64, minimum: 1, maximum: 26214400 }
-        category:
-          $ref: '#/components/schemas/AttachmentCategory'
-          default: INTAKE_PHOTO
+        bytes_size: { type: integer, format: int64, minimum: 1, maximum: 26214400 }
+        size_bytes: { type: integer, format: int64, minimum: 1, maximum: 26214400, description: Backward-compatible size alias. }
 
     PresignAttachmentResponse:
       type: object
-      required: [attachment_id, upload_url, method, s3_key, expires_at]
+      required: [provider, upload_url, timestamp, signature, public_id, folder, api_key, delivery_type, is_public, expires_at]
       properties:
-        attachment_id: { type: string, format: uuid }
+        provider: { type: string, enum: [CLOUDINARY, MOCK] }
         upload_url: { type: string, format: uri }
-        method: { type: string, enum: [PUT], default: PUT }
-        headers:
+        timestamp: { type: integer, format: int64 }
+        signature: { type: string }
+        public_id: { type: string }
+        folder: { type: string, description: "Informational. Do not send to the provider: public_id already contains the folder and only `parameters` are signed." }
+        api_key: { type: string }
+        delivery_type: { type: string }
+        is_public: { type: boolean }
+        parameters:
           type: object
+          description: "Signed upload parameters. Send each one, with file, api_key and signature, as multipart form fields to upload_url."
           additionalProperties: { type: string }
-        s3_key: { type: string }
         expires_at: { type: string, format: date-time }
+
+    LogoPresignRequest:
+      type: object
+      required: [mime_type, bytes_size]
+      properties:
+        mime_type: { type: string, enum: [image/jpeg, image/png, image/webp] }
+        bytes_size: { type: integer, format: int64, minimum: 1, maximum: 2097152 }
+
+    LogoConfirmRequest:
+      type: object
+      required: [public_id, version, signature]
+      properties:
+        public_id: { type: string, minLength: 1 }
+        version: { type: integer, format: int64, minimum: 1 }
+        signature: { type: string, minLength: 1 }
+
+    LogoConfirmResponse:
+      type: object
+      required: [logo_url]
+      properties:
+        logo_url: { type: string, format: uri, description: "Public logo URL. Save it with PATCH /api/v1/organization." }
 
     WorkOrderAttachment:
       type: object
-      required: [id, work_order_id, filename, mime_type, size_bytes, uploaded_by, created_at]
+      required: [id, work_order_id, purpose, provider, provider_asset_id, public_id, resource_type, mime_type, bytes_size, is_public, uploaded_by, created_at]
       properties:
         id: { type: string, format: uuid }
         work_order_id: { type: string, format: uuid }
-        filename: { type: string }
+        purpose: { type: string }
+        provider: { type: string }
+        provider_asset_id: { type: string }
+        public_id: { type: string }
+        resource_type: { type: string }
         mime_type: { type: string }
-        size_bytes: { type: integer, format: int64 }
-        category:
-          $ref: '#/components/schemas/AttachmentCategory'
-        download_url: { type: string, format: uri, nullable: true }
+        bytes_size: { type: integer, format: int64 }
+        is_public: { type: boolean }
+        thumbnail_url: { type: string, format: uri, nullable: true }
+        delivery_url: { type: string, format: uri, nullable: true }
         uploaded_by: { type: string, format: uuid }
         created_at: { type: string, format: date-time }
+        # Legacy aliases retained in client DTOs for installed Flutter clients.
+        filename: { type: string, nullable: true }
+        size_bytes: { type: integer, format: int64 }
+        category: { $ref: '#/components/schemas/AttachmentCategory' }
+        download_url: { type: string, format: uri, nullable: true }
 
     # -------------------------------------------------------------------------
     # Super Admin Platform Control Plane
@@ -2494,7 +4164,7 @@ components:
 
     BillingRecordStatus:
       type: string
-      enum: [DRAFT, ISSUED, PAID, PARTIALLY_PAID, VOID]
+      enum: [DRAFT, ISSUED, PAID, PARTIALLY_PAID, CREDITED, VOID]
 
     CreateBillingRecordRequest:
       type: object
@@ -2507,13 +4177,25 @@ components:
           $ref: '#/components/schemas/Money'
         status:
           $ref: '#/components/schemas/BillingRecordStatus'
-        invoice_number: { type: string, maxLength: 64 }
+        invoice_number: { type: string, maxLength: 64, description: Required for payments and credit notes; invoice issuance numbers are assigned by Tevvit. }
         due_at: { type: string, format: date-time }
         paid_at: { type: string, format: date-time }
         payment_method:
           $ref: '#/components/schemas/PaymentMethod'
         payment_reference: { type: string, maxLength: 120 }
         notes: { type: string, maxLength: 1000 }
+      oneOf:
+        - properties:
+            record_type: { const: INVOICE }
+            status: { const: ISSUED }
+        - required: [invoice_number, paid_at, payment_method, payment_reference]
+          properties:
+            record_type: { const: PAYMENT }
+            status: { const: PAID }
+        - required: [invoice_number, notes]
+          properties:
+            record_type: { const: CREDIT_NOTE }
+            status: { const: ISSUED }
 
     BillingRecord:
       type: object
@@ -2531,10 +4213,7 @@ components:
         invoice_number: { type: string, nullable: true }
         due_at: { type: string, format: date-time, nullable: true }
         paid_at: { type: string, format: date-time, nullable: true }
-        payment_method:
-          nullable: true
-          allOf:
-            - $ref: '#/components/schemas/PaymentMethod'
+        payment_method: { type: string, nullable: true, description: Exact external payment method name recorded at confirmation. }
         payment_reference: { type: string, nullable: true }
         notes: { type: string, nullable: true }
         recorded_by: { type: string, format: uuid }
@@ -2550,6 +4229,285 @@ components:
             $ref: '#/components/schemas/BillingRecord'
         page:
           $ref: '#/components/schemas/CursorPageMeta'
+
+    SaasInvoiceType:
+      type: string
+      enum: [RECURRING, SETUP_FEE, MANUAL]
+
+    SaasInvoiceStatus:
+      type: string
+      enum: [DRAFT, ISSUED, PARTIALLY_PAID, PAID, CREDITED, OVERDUE, VOID]
+
+    SaasInvoiceLineInput:
+      type: object
+      required: [description, quantity, unit_price_minor]
+      properties:
+        description: { type: string, minLength: 1, maxLength: 240 }
+        quantity: { type: integer, minimum: 1 }
+        unit_price_minor: { type: integer, format: int64, minimum: 0 }
+
+    IssueSaasInvoiceRequest:
+      type: object
+      required: [invoice_type]
+      properties:
+        subscription_agreement_id: { type: string, format: uuid, nullable: true }
+        invoice_type: { $ref: '#/components/schemas/SaasInvoiceType' }
+        currency: { type: string, pattern: '^[A-Z]{3}$' }
+        line_items:
+          type: array
+          items: { $ref: '#/components/schemas/SaasInvoiceLineInput' }
+        discount_minor: { type: integer, format: int64, minimum: 0, default: 0 }
+        tax_minor: { type: integer, format: int64, minimum: 0, default: 0 }
+        due_at: { type: string, format: date-time }
+        service_period_start: { type: string, format: date-time }
+        service_period_end: { type: string, format: date-time }
+        notes: { type: string, maxLength: 1000 }
+
+    SaasInvoiceLine:
+      allOf:
+        - $ref: '#/components/schemas/SaasInvoiceLineInput'
+        - type: object
+          required: [line_total]
+          properties:
+            line_total: { $ref: '#/components/schemas/Money' }
+
+    SaasInvoice:
+      type: object
+      required: [id, invoice_number, organization_id, invoice_type, currency, subtotal, discount, tax, total, paid, credited, balance_due, status, line_items, created_at]
+      properties:
+        id: { type: string, format: uuid }
+        invoice_number: { type: string }
+        organization_id: { type: string, format: uuid }
+        subscription_agreement_id: { type: string, format: uuid, nullable: true }
+        agreement_version: { type: integer, nullable: true }
+        invoice_type: { $ref: '#/components/schemas/SaasInvoiceType' }
+        currency: { type: string, pattern: '^[A-Z]{3}$' }
+        subtotal: { $ref: '#/components/schemas/Money' }
+        discount: { $ref: '#/components/schemas/Money' }
+        tax: { $ref: '#/components/schemas/Money' }
+        total: { $ref: '#/components/schemas/Money' }
+        paid: { $ref: '#/components/schemas/Money' }
+        credited: { $ref: '#/components/schemas/Money' }
+        balance_due: { $ref: '#/components/schemas/Money' }
+        status: { $ref: '#/components/schemas/SaasInvoiceStatus' }
+        issued_at: { type: string, format: date-time, nullable: true }
+        due_at: { type: string, format: date-time, nullable: true }
+        service_period_start: { type: string, format: date-time, nullable: true }
+        service_period_end: { type: string, format: date-time, nullable: true }
+        line_items:
+          type: array
+          items: { $ref: '#/components/schemas/SaasInvoiceLine' }
+        notes: { type: string }
+        created_at: { type: string, format: date-time }
+
+    SaasInvoiceListResponse:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items: { $ref: '#/components/schemas/SaasInvoice' }
+
+    ReportSaasPaymentRequest:
+      type: object
+      required: [reported_amount_minor, reported_currency, payment_method_name, transaction_reference]
+      properties:
+        reported_amount_minor: { type: integer, format: int64, minimum: 1 }
+        reported_currency: { type: string, pattern: '^[A-Z]{3}$' }
+        payment_method_name: { type: string, minLength: 1, maxLength: 100 }
+        transaction_reference: { type: string, minLength: 1, maxLength: 160 }
+        payment_date: { type: string, format: date-time }
+        notes: { type: string, maxLength: 1000 }
+
+    SaasPaymentSubmissionStatus:
+      type: string
+      enum: [PENDING_VERIFICATION, VERIFIED, REJECTED, CANCELLED]
+
+    SaasPaymentSubmission:
+      type: object
+      required: [id, organization_id, invoice_id, reported_amount_minor, reported_currency, payment_method_name, transaction_reference, payment_date, status, submitted_by_user_id, created_at]
+      properties:
+        id: { type: string, format: uuid }
+        organization_id: { type: string, format: uuid }
+        invoice_id: { type: string, format: uuid }
+        reported_amount_minor: { type: integer, format: int64 }
+        reported_currency: { type: string, pattern: '^[A-Z]{3}$' }
+        payment_method_name: { type: string }
+        transaction_reference: { type: string }
+        payment_date: { type: string, format: date-time }
+        notes: { type: string }
+        status: { $ref: '#/components/schemas/SaasPaymentSubmissionStatus' }
+        submitted_by_user_id: { type: string, format: uuid }
+        reviewed_by_user_id: { type: string, format: uuid, nullable: true }
+        reviewed_at: { type: string, format: date-time, nullable: true }
+        rejection_reason: { type: string, nullable: true }
+        created_at: { type: string, format: date-time }
+
+    SaasPaymentSubmissionListResponse:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items: { $ref: '#/components/schemas/SaasPaymentSubmission' }
+
+    ConfirmSaasPaymentRequest:
+      type: object
+      required: [allocated_invoice_amount_minor, original_payment_currency, original_payment_amount_minor, settlement_currency, settlement_amount_minor, payment_method_name, transaction_reference]
+      properties:
+        allocated_invoice_amount_minor: { type: integer, format: int64, minimum: 1 }
+        original_payment_currency: { type: string, pattern: '^[A-Z]{3}$' }
+        original_payment_amount_minor: { type: integer, format: int64, minimum: 1 }
+        settlement_currency: { type: string, pattern: '^[A-Z]{3}$' }
+        settlement_amount_minor: { type: integer, format: int64, minimum: 1 }
+        exchange_rate_display: { type: string, maxLength: 80, description: Explicit fixed-point rate text; never used for floating-point arithmetic. }
+        bank_fee_minor: { type: integer, format: int64, minimum: 0, default: 0 }
+        exchange_difference_minor: { type: integer, format: int64, default: 0 }
+        payment_method_name: { type: string, minLength: 1, maxLength: 100 }
+        transaction_reference: { type: string, minLength: 1, maxLength: 160 }
+
+    ConfirmedSaasPayment:
+      type: object
+      required: [id, organization_id, invoice_id, invoice_currency, allocated_invoice_amount_minor, original_payment_currency, original_payment_amount_minor, settlement_currency, settlement_amount_minor, provider, payment_method_name, transaction_reference, receipt_number, verified_by_user_id, verified_at]
+      properties:
+        id: { type: string, format: uuid }
+        organization_id: { type: string, format: uuid }
+        invoice_id: { type: string, format: uuid }
+        submission_id: { type: string, format: uuid, nullable: true }
+        invoice_currency: { type: string, pattern: '^[A-Z]{3}$' }
+        allocated_invoice_amount_minor: { type: integer, format: int64 }
+        original_payment_currency: { type: string, pattern: '^[A-Z]{3}$' }
+        original_payment_amount_minor: { type: integer, format: int64 }
+        settlement_currency: { type: string, pattern: '^[A-Z]{3}$' }
+        settlement_amount_minor: { type: integer, format: int64 }
+        exchange_rate_display: { type: string }
+        bank_fee_minor: { type: integer, format: int64 }
+        exchange_difference_minor: { type: integer, format: int64 }
+        provider: { type: string, enum: [manual_external] }
+        payment_method_name: { type: string }
+        transaction_reference: { type: string }
+        receipt_number: { type: string }
+        verified_by_user_id: { type: string, format: uuid }
+        verified_at: { type: string, format: date-time }
+
+    ConfirmedSaasPaymentResponse:
+      type: object
+      required: [payment, invoice]
+      properties:
+        payment: { $ref: '#/components/schemas/ConfirmedSaasPayment' }
+        invoice: { $ref: '#/components/schemas/SaasInvoice' }
+
+    RejectSaasPaymentRequest:
+      type: object
+      required: [reason]
+      properties:
+        reason: { type: string, minLength: 1, maxLength: 500 }
+
+    CreateSaasCreditNoteRequest:
+      type: object
+      required: [amount_minor, currency, reason]
+      properties:
+        amount_minor: { type: integer, format: int64, minimum: 1 }
+        currency: { type: string, pattern: '^[A-Z]{3}$' }
+        reason: { type: string, minLength: 1, maxLength: 500 }
+
+    SaasCreditNote:
+      type: object
+      required: [id, credit_note_number, invoice_id, organization_id, amount_minor, currency, reason, created_by_user_id, created_at]
+      properties:
+        id: { type: string, format: uuid }
+        credit_note_number: { type: string }
+        invoice_id: { type: string, format: uuid }
+        organization_id: { type: string, format: uuid }
+        amount_minor: { type: integer, format: int64 }
+        currency: { type: string, pattern: '^[A-Z]{3}$' }
+        reason: { type: string }
+        created_by_user_id: { type: string, format: uuid }
+        created_at: { type: string, format: date-time }
+
+    SaasCreditNoteResponse:
+      type: object
+      required: [credit_note, invoice]
+      properties:
+        credit_note: { $ref: '#/components/schemas/SaasCreditNote' }
+        invoice: { $ref: '#/components/schemas/SaasInvoice' }
+
+    BillingIssuerProfile:
+      type: object
+      required: [trading_name, tax_treatment, is_test_mode, is_active]
+      properties:
+        id: { type: string, format: uuid }
+        trading_name: { type: string }
+        legal_provider_name: { type: string }
+        business_address: { type: string }
+        contact_email: { type: string, format: email }
+        contact_phone: { type: string }
+        registration_id: { type: string }
+        tax_registration_id: { type: string }
+        tax_treatment: { type: string }
+        is_test_mode: { type: boolean }
+        is_active: { type: boolean }
+        updated_at: { type: string, format: date-time }
+
+    UpdateBillingIssuerProfileRequest:
+      type: object
+      required: [trading_name, tax_treatment, is_test_mode]
+      properties:
+        trading_name: { type: string, minLength: 1, maxLength: 120 }
+        legal_provider_name: { type: string, maxLength: 200 }
+        business_address: { type: string, maxLength: 1000 }
+        contact_email: { type: string, format: email }
+        contact_phone: { type: string, maxLength: 40 }
+        registration_id: { type: string, maxLength: 120 }
+        tax_registration_id: { type: string, maxLength: 120 }
+        tax_treatment: { type: string, maxLength: 60 }
+        is_test_mode: { type: boolean }
+
+    PaymentInstruction:
+      type: object
+      required: [method_name, beneficiary_name, account_details, supported_currencies]
+      properties:
+        id: { type: string, format: uuid }
+        organization_id: { type: string, format: uuid, nullable: true }
+        method_name: { type: string, minLength: 1, maxLength: 120 }
+        beneficiary_name: { type: string, minLength: 1, maxLength: 160 }
+        bank_name: { type: string, maxLength: 160 }
+        account_details: { type: string, minLength: 1, maxLength: 1000 }
+        swift_bic: { type: string, maxLength: 20 }
+        supported_currencies:
+          type: array
+          minItems: 1
+          items: { type: string, pattern: '^[A-Z]{3}$' }
+        reference_instructions: { type: string, maxLength: 500 }
+        additional_guidance: { type: string, maxLength: 1000 }
+        is_active: { type: boolean, default: true }
+
+    PaymentInstructionListResponse:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items: { $ref: '#/components/schemas/PaymentInstruction' }
+
+    SaasCurrencySummary:
+      type: object
+      required: [currency, invoiced_minor, collected_minor, outstanding_minor, credited_minor]
+      properties:
+        currency: { type: string, pattern: '^[A-Z]{3}$' }
+        invoiced_minor: { type: integer, format: int64 }
+        collected_minor: { type: integer, format: int64, description: Confirmed payment allocations only; does not include issued invoices. }
+        outstanding_minor: { type: integer, format: int64 }
+        credited_minor: { type: integer, format: int64 }
+
+    SaasBillingSummaryResponse:
+      type: object
+      required: [items, currency_policy]
+      properties:
+        items:
+          type: array
+          items: { $ref: '#/components/schemas/SaasCurrencySummary' }
+        currency_policy: { type: string }
 
     UpsertAppVersionRequest:
       type: object

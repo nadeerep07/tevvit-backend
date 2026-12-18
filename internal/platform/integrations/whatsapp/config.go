@@ -9,8 +9,8 @@ import (
 )
 
 const (
-	// DefaultAPIVersion is the default Meta Graph API version used for WhatsApp Cloud API calls.
-	DefaultAPIVersion = "v21.0"
+	// DefaultAPIVersion is the current Meta Graph API version used for WhatsApp Cloud API calls.
+	DefaultAPIVersion = "v27.0"
 	// DefaultBaseURL is the official Meta Graph API host.
 	DefaultBaseURL = "https://graph.facebook.com"
 	// DefaultHTTPTimeout is the default outbound HTTP timeout for Meta Graph API requests.

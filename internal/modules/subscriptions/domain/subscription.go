@@ -99,6 +99,7 @@ type SubscriptionAgreement struct {
 	CustomTerms                string
 	InternalNotes              string
 	CreatedBy                  string
+	IdempotencyKey             string
 	CreatedAt                  time.Time
 }
 

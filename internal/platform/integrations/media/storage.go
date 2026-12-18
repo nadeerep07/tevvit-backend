@@ -36,6 +36,9 @@ var (
 	ErrFileTooLarge = errors.New("media file exceeds maximum allowed size")
 	// ErrInvalidAssetRequest indicates missing or malformed request fields.
 	ErrInvalidAssetRequest = errors.New("invalid media asset request")
+	// ErrUploadNotVerified indicates the provider's upload-response signature did not match,
+	// so the client cannot prove the asset was really uploaded through a Tevvit grant.
+	ErrUploadNotVerified = errors.New("media upload could not be verified")
 )
 
 // AssetPurpose categorizes why a media asset is stored and dictates its visibility boundary.
@@ -253,4 +256,7 @@ type MediaStorage interface {
 	BuildDeliveryURL(ctx context.Context, asset AssetMetadata, opts DeliveryURLOptions) (string, error)
 	BuildThumbnailURL(ctx context.Context, asset AssetMetadata, opts DeliveryURLOptions) (string, error)
 	DeleteAsset(ctx context.Context, asset AssetMetadata) error
+	// VerifyUploadResponse checks the signature the provider returned to the client after a
+	// direct upload. It proves publicID was really uploaded with this account's credentials.
+	VerifyUploadResponse(ctx context.Context, publicID string, version int64, signature string) error
 }

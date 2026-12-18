@@ -4,11 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"strings"
 	"time"
 
 	authtransport "github.com/tevvit/tevvit-backend/internal/modules/auth/transport"
+	billingapp "github.com/tevvit/tevvit-backend/internal/modules/billing/application"
 	"github.com/tevvit/tevvit-backend/internal/modules/subscriptions/application"
 	"github.com/tevvit/tevvit-backend/internal/modules/subscriptions/domain"
 )
@@ -17,6 +19,7 @@ import (
 // aligned with contracts/openapi/openapi.v1.yaml (v1.1.0).
 type Handler struct {
 	Service   *application.Service
+	Billing   *billingapp.Service
 	OrgExists func(ctx context.Context, orgID string) bool
 }
 
@@ -205,10 +208,21 @@ func (h Handler) CreatePlatformOrganizationSubscription(w http.ResponseWriter, r
 		CustomTerms:                req.CustomTerms,
 		InternalNotes:              req.Notes,
 		CreatedBy:                  id.UserID,
+		IdempotencyKey:             strings.TrimSpace(r.Header.Get("Idempotency-Key")),
 	})
 	if err != nil {
 		writeSubError(w, r, err)
 		return
+	}
+	if ag.SetupFeeMinor > 0 {
+		if h.Billing == nil {
+			writeError(w, r, http.StatusServiceUnavailable, "BILLING_UNAVAILABLE", "Billing service is unavailable; the agreement was saved and setup invoice can be retried.")
+			return
+		}
+		if _, err := h.Billing.IssueSetupFee(r.Context(), ag, nil, ag.ID, id.UserID); err != nil {
+			writeSubError(w, r, fmt.Errorf("create setup invoice: %w", err))
+			return
+		}
 	}
 
 	writeJSON(w, http.StatusCreated, toAgreementResponse(ag))

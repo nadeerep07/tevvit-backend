@@ -13,7 +13,14 @@ const (
 	ActionQuoteApprove = "quote_approve"
 	// ActionQuoteDecline is the structured payload prefix for quotation decline buttons.
 	ActionQuoteDecline = "quote_decline"
+	// ActionCancelRequest is the "Cancel booking" button: wo_cancel:<org_id>:<work_order_id>:v1.
+	// It only asks; staff confirm the cancellation in Workspace.
+	ActionCancelRequest = "wo_cancel"
 )
+
+func knownButtonAction(action string) bool {
+	return action == ActionQuoteApprove || action == ActionQuoteDecline || action == ActionCancelRequest
+}
 
 // ButtonPayload represents a strictly structured, versioned quick-reply button payload:
 //   - quote_approve:<org_id>:<quote_id>:v<version>
@@ -21,14 +28,22 @@ const (
 type ButtonPayload struct {
 	Action         string
 	OrganizationID string
-	QuotationID    string
-	Version        int
+	// QuotationID is the quotation for approve/decline buttons.
+	QuotationID string
+	// WorkOrderID is the work order for the cancel-booking button.
+	WorkOrderID string
+	Version     int
+}
+
+// EncodeCancelRequestPayload builds the "Cancel booking" button payload for a work order.
+func EncodeCancelRequestPayload(orgID, workOrderID string) (string, error) {
+	return EncodeButtonPayload(ActionCancelRequest, orgID, workOrderID, 1)
 }
 
 // EncodeButtonPayload builds a validated versioned quick-reply button payload string.
 func EncodeButtonPayload(action, orgID, quoteID string, version int) (string, error) {
 	action = strings.TrimSpace(action)
-	if action != ActionQuoteApprove && action != ActionQuoteDecline {
+	if !knownButtonAction(action) {
 		return "", fmt.Errorf("invalid button action %q", action)
 	}
 	orgID = strings.TrimSpace(orgID)
@@ -59,7 +74,7 @@ func ParseButtonPayload(raw string) (ButtonPayload, error) {
 	}
 
 	action, orgID, quoteID, versionPart := parts[0], parts[1], parts[2], parts[3]
-	if action != ActionQuoteApprove && action != ActionQuoteDecline {
+	if !knownButtonAction(action) {
 		return ButtonPayload{}, fmt.Errorf("unsupported button action %q", action)
 	}
 	if orgID == "" || quoteID == "" {
@@ -73,12 +88,13 @@ func ParseButtonPayload(raw string) (ButtonPayload, error) {
 		return ButtonPayload{}, fmt.Errorf("invalid quotation version in %q", versionPart)
 	}
 
-	return ButtonPayload{
-		Action:         action,
-		OrganizationID: orgID,
-		QuotationID:    quoteID,
-		Version:        version,
-	}, nil
+	out := ButtonPayload{Action: action, OrganizationID: orgID, Version: version}
+	if action == ActionCancelRequest {
+		out.WorkOrderID = quoteID
+	} else {
+		out.QuotationID = quoteID
+	}
+	return out, nil
 }
 
 // NormalizeE164Digits converts an E.164 phone number (e.g. "+971 50 123 4567")

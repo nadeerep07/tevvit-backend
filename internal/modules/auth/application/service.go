@@ -2,6 +2,7 @@ package application
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/url"
 	"strings"
@@ -31,6 +32,12 @@ type SessionRepository interface {
 	RevokeOtherByUser(ctx context.Context, userID, keepSessionID string, revokedAt time.Time) error
 	RevokeByOrganization(ctx context.Context, organizationID string, revokedAt time.Time) error
 	RevokeByUserAndOrganization(ctx context.Context, userID, organizationID string, revokedAt time.Time) error
+}
+
+// SessionActivityRepository atomically records trusted server-time activity only
+// while the session remains active and inside its current idle window.
+type SessionActivityRepository interface {
+	TouchActivity(ctx context.Context, sessionID string, now time.Time, idleTimeout time.Duration) (bool, error)
 }
 
 // OrganizationStatusChecker resolves the current lifecycle status of an organization
@@ -73,6 +80,8 @@ type AuthAuditEntry struct {
 	ResourceID    string
 	AfterJSON     map[string]any
 	RequestID     string
+	// Result is "SUCCESS" (default when empty) or "FAILURE" for rejected attempts.
+	Result string
 }
 
 // AuthAuditLogger records authentication audit events.
@@ -98,19 +107,31 @@ type ResetPasswordInput struct {
 
 // LoginInput holds validated credentials and requested audience for login.
 type LoginInput struct {
-	Email          string
-	Password       string
-	Audience       domain.Audience
-	OrganizationID string
+	Email            string
+	Password         string
+	Audience         domain.Audience
+	OrganizationID   string
+	SessionPolicyKey domain.SessionPolicyKey
 }
 
 // AuthResult holds the issued token pair and authenticated identity.
 type AuthResult struct {
-	AccessToken        string
-	RefreshToken       string
-	ExpiresInSeconds   int
-	Identity           domain.Identity
-	MustChangePassword bool
+	AccessToken             string
+	RefreshToken            string
+	ExpiresInSeconds        int
+	Identity                domain.Identity
+	MustChangePassword      bool
+	SessionExpiresAt        time.Time
+	IdleExpiresAt           time.Time
+	RefreshExpiresAt        time.Time
+	RefreshExpiresInSeconds int
+	SessionPolicyKey        domain.SessionPolicyKey
+
+	// Set instead of tokens when the password was right but a second factor is still needed.
+	MFARequired           bool
+	MFAEnrollmentRequired bool
+	MFAChallengeToken     string
+	MFAChallengeExpiresAt time.Time
 }
 
 // MembershipSummary describes an organization membership returned by GET /api/v1/me.
@@ -136,18 +157,21 @@ type MeProfile struct {
 
 // Service implements authentication, rotating refresh sessions, and identity resolution.
 type Service struct {
-	users         UserRepository
-	sessions      SessionRepository
-	resetTokens   PasswordResetTokenRepository
-	emailSender   EmailSender
-	auditLogger   AuthAuditLogger
-	hasher        PasswordHasher
-	tokens        TokenIssuer
-	orgStatus     OrganizationStatusChecker
-	refreshTTL    time.Duration
-	resetTokenTTL time.Duration
-	publicWebURL  string
-	now           func() time.Time
+	users           UserRepository
+	sessions        SessionRepository
+	resetTokens     PasswordResetTokenRepository
+	emailSender     EmailSender
+	auditLogger     AuthAuditLogger
+	hasher          PasswordHasher
+	tokens          TokenIssuer
+	orgStatus       OrganizationStatusChecker
+	refreshTTL      time.Duration
+	sessionPolicies domain.SessionPolicies
+	resetTokenTTL   time.Duration
+	publicWebURL    string
+	now             func() time.Time
+	mfa             *mfaConfig
+	admins          PlatformAdminStore
 }
 
 // NewService constructs an authentication application service.
@@ -161,7 +185,7 @@ func NewService(
 	if refreshTTL <= 0 {
 		refreshTTL = 7 * 24 * time.Hour
 	}
-	return &Service{
+	svc := &Service{
 		users:         users,
 		sessions:      sessions,
 		resetTokens:   NewInMemoryPasswordResetTokenRepository(),
@@ -172,6 +196,29 @@ func NewService(
 		publicWebURL:  "http://localhost:3000",
 		now:           time.Now,
 	}
+	return svc.WithSessionPolicies(domain.DefaultSessionPolicies())
+}
+
+// WithSessionPolicies configures immutable per-application session limits.
+func (s *Service) WithSessionPolicies(policies domain.SessionPolicies) *Service {
+	if policies == nil || policies.Validate() != nil {
+		return s
+	}
+	copyPolicies := make(domain.SessionPolicies, len(policies))
+	for key, policy := range policies {
+		copyPolicies[key] = policy
+	}
+	s.sessionPolicies = copyPolicies
+	if signer, ok := s.tokens.(*security.JWTSigner); ok {
+		signer.WithAccessTokenTTLResolver(func(identity domain.Identity) time.Duration {
+			policy, exists := copyPolicies[identity.SessionPolicyKey]
+			if !exists {
+				return copyPolicies[domain.SessionPolicyWorkspace].AccessTokenTTL
+			}
+			return policy.AccessTokenTTL
+		})
+	}
+	return s
 }
 
 // WithClock overrides the clock function (for deterministic tests).
@@ -238,6 +285,10 @@ func (s *Service) Login(ctx context.Context, in LoginInput) (AuthResult, error) 
 	if !aud.Valid() {
 		return AuthResult{}, domain.ErrAudienceMismatch
 	}
+	policyKey, policy, err := s.sessionPolicy(aud, in.SessionPolicyKey)
+	if err != nil {
+		return AuthResult{}, err
+	}
 
 	user, err := s.users.FindByEmail(ctx, email)
 	if err != nil {
@@ -261,6 +312,25 @@ func (s *Service) Login(ctx context.Context, in LoginInput) (AuthResult, error) 
 		return AuthResult{}, err
 	}
 
+	if aud == domain.AudiencePlatformAdmin {
+		if res, handled, err := s.beginPlatformMFA(user, role, activeOrgID, policyKey); handled || err != nil {
+			return res, err
+		}
+	}
+
+	return s.issueSession(ctx, user, aud, role, activeOrgID, policyKey, policy)
+}
+
+// issueSession creates the refresh session and access token once every login factor has passed.
+func (s *Service) issueSession(
+	ctx context.Context,
+	user *domain.User,
+	aud domain.Audience,
+	role domain.RoleKey,
+	activeOrgID string,
+	policyKey domain.SessionPolicyKey,
+	policy domain.SessionPolicy,
+) (AuthResult, error) {
 	now := s.now().UTC()
 	sessionID, err := security.NewUUIDv4()
 	if err != nil {
@@ -275,6 +345,11 @@ func (s *Service) Login(ctx context.Context, in LoginInput) (AuthResult, error) 
 		return AuthResult{}, err
 	}
 
+	absoluteExpiresAt := now.Add(policy.AbsoluteTimeout)
+	refreshExpiresAt := now.Add(s.refreshTTL)
+	if absoluteExpiresAt.Before(refreshExpiresAt) {
+		refreshExpiresAt = absoluteExpiresAt
+	}
 	session := domain.Session{
 		ID:                   sessionID,
 		UserID:               user.ID,
@@ -282,7 +357,11 @@ func (s *Service) Login(ctx context.Context, in LoginInput) (AuthResult, error) 
 		ActiveOrganizationID: activeOrgID,
 		TokenFamilyID:        familyID,
 		RefreshTokenHash:     security.HashRefreshToken(rawRefresh),
-		ExpiresAt:            now.Add(s.refreshTTL),
+		PolicyKey:            policyKey,
+		AbsoluteExpiresAt:    absoluteExpiresAt,
+		LastActivityAt:       now,
+		PolicyIdleTimeout:    policy.IdleTimeout,
+		ExpiresAt:            refreshExpiresAt,
 		CreatedAt:            now,
 	}
 	if err := s.sessions.Create(ctx, session); err != nil {
@@ -296,6 +375,7 @@ func (s *Service) Login(ctx context.Context, in LoginInput) (AuthResult, error) 
 		ActiveOrganizationID: activeOrgID,
 		Role:                 role,
 		Permissions:          domain.PermissionsForRole(role),
+		SessionPolicyKey:     policyKey,
 	}
 
 	accessToken, expSec, err := s.tokens.Issue(identity)
@@ -304,11 +384,16 @@ func (s *Service) Login(ctx context.Context, in LoginInput) (AuthResult, error) 
 	}
 
 	return AuthResult{
-		AccessToken:        accessToken,
-		RefreshToken:       rawRefresh,
-		ExpiresInSeconds:   expSec,
-		Identity:           identity,
-		MustChangePassword: user.MustChangePassword,
+		AccessToken:             accessToken,
+		RefreshToken:            rawRefresh,
+		ExpiresInSeconds:        expSec,
+		Identity:                identity,
+		MustChangePassword:      user.MustChangePassword,
+		SessionExpiresAt:        session.AbsoluteExpiresAt,
+		IdleExpiresAt:           session.LastActivityAt.Add(policy.IdleTimeout),
+		RefreshExpiresAt:        session.ExpiresAt,
+		RefreshExpiresInSeconds: max(0, int(refreshExpiresAt.Sub(now).Seconds())),
+		SessionPolicyKey:        policyKey,
 	}, nil
 }
 
@@ -329,6 +414,10 @@ func (s *Service) Refresh(ctx context.Context, rawRefreshToken string) (AuthResu
 	}
 
 	now := s.now().UTC()
+	policyKey, policy, err := s.sessionPolicy(session.Audience, session.PolicyKey)
+	if err != nil {
+		return AuthResult{}, err
+	}
 
 	// Reuse detection: any presentation of an already rotated or revoked token revokes the entire family.
 	if session.RotatedAt != nil || session.RevokedAt != nil {
@@ -336,6 +425,9 @@ func (s *Service) Refresh(ctx context.Context, rawRefreshToken string) (AuthResu
 		return AuthResult{}, domain.ErrRefreshTokenReused
 	}
 
+	if err := session.ExpiryError(now, policy); err != nil {
+		return AuthResult{}, err
+	}
 	if !now.Before(session.ExpiresAt) {
 		return AuthResult{}, domain.ErrTokenExpired
 	}
@@ -364,6 +456,10 @@ func (s *Service) Refresh(ctx context.Context, rawRefreshToken string) (AuthResu
 		return AuthResult{}, err
 	}
 
+	refreshExpiresAt := now.Add(s.refreshTTL)
+	if session.AbsoluteExpiresAt.Before(refreshExpiresAt) {
+		refreshExpiresAt = session.AbsoluteExpiresAt
+	}
 	newSession := domain.Session{
 		ID:                   newSessionID,
 		UserID:               user.ID,
@@ -371,7 +467,11 @@ func (s *Service) Refresh(ctx context.Context, rawRefreshToken string) (AuthResu
 		ActiveOrganizationID: activeOrgID,
 		TokenFamilyID:        session.TokenFamilyID,
 		RefreshTokenHash:     security.HashRefreshToken(newRawRefresh),
-		ExpiresAt:            now.Add(s.refreshTTL),
+		PolicyKey:            policyKey,
+		AbsoluteExpiresAt:    session.AbsoluteExpiresAt,
+		LastActivityAt:       session.LastActivityAt,
+		PolicyIdleTimeout:    policy.IdleTimeout,
+		ExpiresAt:            refreshExpiresAt,
 		CreatedAt:            now,
 	}
 
@@ -386,6 +486,7 @@ func (s *Service) Refresh(ctx context.Context, rawRefreshToken string) (AuthResu
 		ActiveOrganizationID: activeOrgID,
 		Role:                 role,
 		Permissions:          domain.PermissionsForRole(role),
+		SessionPolicyKey:     policyKey,
 	}
 
 	accessToken, expSec, err := s.tokens.Issue(identity)
@@ -394,11 +495,16 @@ func (s *Service) Refresh(ctx context.Context, rawRefreshToken string) (AuthResu
 	}
 
 	return AuthResult{
-		AccessToken:        accessToken,
-		RefreshToken:       newRawRefresh,
-		ExpiresInSeconds:   expSec,
-		Identity:           identity,
-		MustChangePassword: user.MustChangePassword,
+		AccessToken:             accessToken,
+		RefreshToken:            newRawRefresh,
+		ExpiresInSeconds:        expSec,
+		Identity:                identity,
+		MustChangePassword:      user.MustChangePassword,
+		SessionExpiresAt:        session.AbsoluteExpiresAt,
+		IdleExpiresAt:           session.LastActivityAt.Add(policy.IdleTimeout),
+		RefreshExpiresAt:        newSession.ExpiresAt,
+		RefreshExpiresInSeconds: max(0, int(refreshExpiresAt.Sub(now).Seconds())),
+		SessionPolicyKey:        policyKey,
 	}, nil
 }
 
@@ -406,6 +512,12 @@ func (s *Service) Refresh(ctx context.Context, rawRefreshToken string) (AuthResu
 // For platform_admin sessions, it also verifies that the user is still an active platform administrator
 // so deactivating a row in platform.platform_admins immediately rejects existing unexpired JWTs.
 func (s *Service) ValidateSession(ctx context.Context, sessionID string) error {
+	return s.ValidateSessionActivity(ctx, sessionID, false)
+}
+
+// ValidateSessionActivity enforces server-time idle/absolute limits and optionally
+// advances activity for requests explicitly classified as user-driven.
+func (s *Service) ValidateSessionActivity(ctx context.Context, sessionID string, qualifyingActivity bool) error {
 	if strings.TrimSpace(sessionID) == "" {
 		return domain.ErrInvalidToken
 	}
@@ -413,8 +525,40 @@ func (s *Service) ValidateSession(ctx context.Context, sessionID string) error {
 	if err != nil {
 		return err
 	}
-	if session == nil || !session.IsActive(s.now().UTC()) {
+	if session == nil {
 		return domain.ErrInvalidToken
+	}
+	now := s.now().UTC()
+	_, policy, err := s.sessionPolicy(session.Audience, session.PolicyKey)
+	if err != nil {
+		return err
+	}
+	if err := session.ExpiryError(now, policy); err != nil {
+		return err
+	}
+	if qualifyingActivity {
+		activityRepo, ok := s.sessions.(SessionActivityRepository)
+		if !ok {
+			return errors.New("session repository does not support activity tracking")
+		}
+		touched, err := activityRepo.TouchActivity(ctx, sessionID, now, policy.IdleTimeout)
+		if err != nil {
+			return err
+		}
+		if !touched {
+			// Reload to report the authoritative expiry reason after a concurrent timeout.
+			latest, findErr := s.sessions.FindByID(ctx, sessionID)
+			if findErr != nil {
+				return findErr
+			}
+			if latest == nil {
+				return domain.ErrInvalidToken
+			}
+			if expiryErr := latest.ExpiryError(now, policy); expiryErr != nil {
+				return expiryErr
+			}
+			return domain.ErrInvalidToken
+		}
 	}
 	if session.Audience == domain.AudiencePlatformAdmin {
 		user, err := s.users.FindByID(ctx, session.UserID)
@@ -426,6 +570,20 @@ func (s *Service) ValidateSession(ctx context.Context, sessionID string) error {
 		}
 	}
 	return nil
+}
+
+func (s *Service) sessionPolicy(audience domain.Audience, requested domain.SessionPolicyKey) (domain.SessionPolicyKey, domain.SessionPolicy, error) {
+	key := requested
+	if audience == domain.AudiencePlatformAdmin {
+		key = domain.SessionPolicyHQ
+	} else if key == "" {
+		key = domain.SessionPolicyWorkspace
+	}
+	policy, ok := s.sessionPolicies.For(key)
+	if !ok {
+		return "", domain.SessionPolicy{}, domain.ErrAudienceMismatch
+	}
+	return key, policy, nil
 }
 
 // Logout revokes the current session.

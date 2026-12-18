@@ -45,6 +45,23 @@ type metaCloudAPIDispatcher struct {
 }
 
 func (d metaCloudAPIDispatcher) Dispatch(ctx context.Context, req integrations.NotificationRequest) (integrations.NotificationDispatchResult, error) {
+	// Customer updates use a Meta-approved template, so they reach customers who have not
+	// written to the shop in the last 24 hours.
+	if send, ok, err := whatsapp.TemplateSendFor(req); ok {
+		if err != nil {
+			return integrations.NotificationDispatchResult{}, err
+		}
+		res, err := d.client.SendCatalogueTemplate(ctx, send)
+		if err != nil {
+			return integrations.NotificationDispatchResult{}, err
+		}
+		return integrations.NotificationDispatchResult{
+			Channel:           integrations.ChannelWhatsAppCloudAPI,
+			Status:            integrations.DeliveryStatusSent,
+			ProviderMessageID: res.MessageID,
+			PreparedAt:        time.Now().UTC(),
+		}, nil
+	}
 	if req.Event == integrations.EventQuotationReady && req.QuotationID != "" && req.QuotationVersion > 0 {
 		res, err := d.client.SendQuotationQuickReply(ctx, whatsapp.QuotationQuickReplyRequest{
 			OrganizationID:   req.OrganizationID,

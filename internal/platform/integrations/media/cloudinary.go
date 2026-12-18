@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha1"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -44,6 +45,9 @@ type CloudinaryConfig struct {
 	DefaultSignedURLTTL time.Duration
 	// SignatureAlgorithm selects "sha1" (Cloudinary default) or "sha256" for upload/destroy signing.
 	SignatureAlgorithm string
+	// UploadPreset optionally names a Cloudinary *signed* upload preset applied to private
+	// (work-order) uploads. It is included in the signed parameters.
+	UploadPreset string
 }
 
 // LoadCloudinaryConfigFromEnv loads Cloudinary configuration from standard environment variables.
@@ -70,6 +74,7 @@ func LoadCloudinaryConfigFromEnv() CloudinaryConfig {
 		Policy:              DefaultUploadPolicy(),
 		DefaultSignedURLTTL: DefaultSignedURLTTL,
 		SignatureAlgorithm:  sigAlgo,
+		UploadPreset:        strings.TrimSpace(os.Getenv("CLOUDINARY_UPLOAD_PRESET")),
 	}
 }
 
@@ -83,13 +88,14 @@ func (c CloudinaryConfig) IsConfigured() bool {
 // String redacts APISecret so CloudinaryConfig is safe if accidentally formatted in logs.
 func (c CloudinaryConfig) String() string {
 	return fmt.Sprintf(
-		"media.CloudinaryConfig{CloudName:%q APIKeySet:%t APISecretSet:%t UploadBaseURL:%q DeliveryBaseURL:%q SignatureAlgorithm:%q}",
+		"media.CloudinaryConfig{CloudName:%q APIKeySet:%t APISecretSet:%t UploadBaseURL:%q DeliveryBaseURL:%q SignatureAlgorithm:%q UploadPreset:%q}",
 		c.CloudName,
 		strings.TrimSpace(c.APIKey) != "",
 		strings.TrimSpace(c.APISecret) != "",
 		c.UploadBaseURL,
 		c.DeliveryBaseURL,
 		c.SignatureAlgorithm,
+		c.UploadPreset,
 	)
 }
 
@@ -185,6 +191,9 @@ func (s *CloudinaryStorage) GenerateSignedUpload(_ context.Context, req SignedUp
 		"public_id": publicID,
 		"timestamp": strconv.FormatInt(ts, 10),
 		"type":      deliveryType,
+	}
+	if preset := strings.TrimSpace(s.cfg.UploadPreset); preset != "" && !isPublic {
+		signedParams["upload_preset"] = preset
 	}
 	signature := SignCloudinaryParams(signedParams, s.cfg.APISecret, s.cfg.SignatureAlgorithm)
 
@@ -323,6 +332,28 @@ func (s *CloudinaryStorage) DeleteAsset(ctx context.Context, asset AssetMetadata
 	}
 	if parsed.Result != "ok" && parsed.Result != "not found" {
 		return fmt.Errorf("unexpected cloudinary destroy result %q", parsed.Result)
+	}
+	return nil
+}
+
+// VerifyUploadResponse checks the "signature" field Cloudinary returns from an upload.
+// Cloudinary signs public_id and version with the account's API secret, so a match proves the
+// asset exists under this public_id and was uploaded through this account.
+func (s *CloudinaryStorage) VerifyUploadResponse(_ context.Context, publicID string, version int64, signature string) error {
+	if !s.cfg.IsConfigured() {
+		return ErrStorageUnavailable
+	}
+	publicID = strings.TrimSpace(publicID)
+	signature = strings.ToLower(strings.TrimSpace(signature))
+	if publicID == "" || version <= 0 || signature == "" {
+		return fmt.Errorf("%w: public_id, version and signature are required", ErrUploadNotVerified)
+	}
+	expected := SignCloudinaryParams(map[string]string{
+		"public_id": publicID,
+		"version":   strconv.FormatInt(version, 10),
+	}, s.cfg.APISecret, s.cfg.SignatureAlgorithm)
+	if subtle.ConstantTimeCompare([]byte(expected), []byte(signature)) != 1 {
+		return ErrUploadNotVerified
 	}
 	return nil
 }

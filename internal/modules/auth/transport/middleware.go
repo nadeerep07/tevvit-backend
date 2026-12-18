@@ -20,6 +20,7 @@ const (
 	OwnerCSRFCookieName       = "tevvit_owner_csrf"
 	CSRFHeaderName            = "X-CSRF-Token"
 	AppScopeHeaderName        = "X-Tevvit-App"
+	UserActivityHeaderName    = "X-Tevvit-User-Activity"
 )
 
 // ResolveCookieNames returns the audience/app-scoped refresh and CSRF cookie names so
@@ -46,6 +47,10 @@ type TokenVerifier interface {
 // SessionValidator verifies that a session referenced by a JWT has not been revoked.
 type SessionValidator interface {
 	ValidateSession(ctx context.Context, sessionID string) error
+}
+
+type SessionActivityValidator interface {
+	ValidateSessionActivity(ctx context.Context, sessionID string, qualifyingActivity bool) error
 }
 
 // PasswordChangeChecker verifies that the authenticated user has cleared any mandatory password change.
@@ -112,8 +117,22 @@ func Authenticate(verifier TokenVerifier, sessions SessionValidator) func(http.H
 			}
 
 			if sessions != nil {
-				if err := sessions.ValidateSession(r.Context(), identity.SessionID); err != nil {
-					writeError(w, r, http.StatusUnauthorized, "SESSION_REVOKED", "Session is no longer active.")
+				var sessionErr error
+				if activityValidator, ok := sessions.(SessionActivityValidator); ok {
+					qualifyingActivity := r.Header.Get(UserActivityHeaderName) == "1"
+					sessionErr = activityValidator.ValidateSessionActivity(r.Context(), identity.SessionID, qualifyingActivity)
+				} else {
+					sessionErr = sessions.ValidateSession(r.Context(), identity.SessionID)
+				}
+				if sessionErr != nil {
+					switch {
+					case errors.Is(sessionErr, domain.ErrSessionIdleExpired):
+						writeError(w, r, http.StatusUnauthorized, "SESSION_IDLE_EXPIRED", "Session expired after inactivity.")
+					case errors.Is(sessionErr, domain.ErrSessionAbsoluteExpired):
+						writeError(w, r, http.StatusUnauthorized, "SESSION_ABSOLUTE_EXPIRED", "Session reached its maximum lifetime.")
+					default:
+						writeError(w, r, http.StatusUnauthorized, "SESSION_REVOKED", "Session is no longer active.")
+					}
 					return
 				}
 			}

@@ -22,5 +22,5 @@ make build
 
 ## Canonical Ownership
 - **API Contracts**: `contracts/openapi/openapi.v1.yaml` (single source of truth for `tevvit-web` and `tevvit-mobile`)
-- **Production Orchestration**: `infrastructure/deploy/docker-compose.prod.yml` & `infrastructure/nginx/tevvit.conf.template`
+- **Production Orchestration**: `infrastructure/deploy/docker-compose.prod.yml` & `infrastructure/nginx/tevvit.conf`
 - **Cross-Project Docs & ADRs**: `docs/` (synced to parent workspace via `../scripts/sync-workspace-docs.sh`)

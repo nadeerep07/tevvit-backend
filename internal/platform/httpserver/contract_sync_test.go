@@ -14,13 +14,31 @@ import (
 // deferredOpenAPIRoutes lists Phase 2 / Batch 2+ endpoints documented ahead of time in openapi.v1.yaml
 // that are intentionally not yet mounted in Phase B Batch 1.
 var deferredOpenAPIRoutes = map[string]bool{
-	"POST /api/v1/work-orders/{id}/attachments/presign":        true,
-	"GET /api/v1/platform/organizations/{id}/billing-records":  true,
-	"POST /api/v1/platform/organizations/{id}/billing-records": true,
-	"GET /api/v1/platform/app-versions":                        true,
-	"POST /api/v1/platform/app-versions":                       true,
-	"GET /api/v1/webhooks/whatsapp":                            true,
-	"POST /api/v1/webhooks/whatsapp":                           true,
+	"GET /api/v1/platform/app-versions":  true,
+	"POST /api/v1/platform/app-versions": true,
+}
+
+func TestMountedRoutesAreDocumented(t *testing.T) {
+	source, err := os.ReadFile("server.go")
+	if err != nil {
+		t.Fatalf("read server.go: %v", err)
+	}
+	spec, err := os.ReadFile(filepath.Join("..", "..", "..", "contracts", "openapi", "openapi.v1.yaml"))
+	if err != nil {
+		t.Fatalf("read openapi.v1.yaml: %v", err)
+	}
+	decl := regexp.MustCompile(`mux\.Handle\("(GET|POST|PUT|PATCH|DELETE) ([^"]+)"`)
+	pathDecl := regexp.MustCompile(`(?m)^  (/[^:]+):$`)
+	docPaths := map[string]bool{}
+	for _, match := range pathDecl.FindAllSubmatch(spec, -1) {
+		docPaths[string(match[1])] = true
+	}
+	for _, match := range decl.FindAllSubmatch(source, -1) {
+		path := string(match[2])
+		if !docPaths[path] {
+			t.Errorf("mounted route %s %s is missing from OpenAPI paths", match[1], path)
+		}
+	}
 }
 
 func TestOpenAPIContractRoutesMounted(t *testing.T) {

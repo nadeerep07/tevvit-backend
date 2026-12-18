@@ -364,7 +364,7 @@ func TestCloudAPIClient_HTTPContracts(t *testing.T) {
 		client, err := NewCloudAPIClient(Config{
 			AccessToken:   "secret-token-xyz",
 			PhoneNumberID: "99887766",
-			APIVersion:    "v21.0",
+			APIVersion:    "v27.0",
 			BaseURL:       "https://graph.facebook.com",
 		}, httpClient)
 		if err != nil {
@@ -375,7 +375,7 @@ func TestCloudAPIClient_HTTPContracts(t *testing.T) {
 		if err != nil {
 			t.Fatalf("SendTextTestMessage failed: %v", err)
 		}
-		if gotPath != "/v21.0/99887766/messages" {
+		if gotPath != "/v27.0/99887766/messages" {
 			t.Errorf("unexpected path: %q", gotPath)
 		}
 		if gotAuth != "Bearer secret-token-xyz" {

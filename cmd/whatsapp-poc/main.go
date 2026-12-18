@@ -62,14 +62,14 @@ func printUsage(out io.Writer) {
 	fmt.Fprintln(out, `Tevvit WhatsApp Cloud API Isolated PoC CLI
 
 Usage:
-  whatsapp-poc send-test     [--mock] [--to +9715XXXXXXX] [--message "..."]
+  whatsapp-poc send-test     [--mock] [--to +9715XXXXXXX] [--template hello_world] [--lang en_US]
   whatsapp-poc send-quote    [--mock] [--to +9715XXXXXXX] [--org-id org_poc_001] [--quote-id QT-POC-001] [--version 1] [--work-order WO-POC-001] [--amount "AED 350.00"] [--template ""]
   whatsapp-poc serve-webhook [--addr :8090] [--org-id org_poc_001] [--quote-id QT-POC-001] [--version 1] [--customer-phone ""]
 
 Environment Variables:
   WHATSAPP_ACCESS_TOKEN         Meta System User / Temporary Cloud API token (never commit)
   WHATSAPP_PHONE_NUMBER_ID      Meta WhatsApp Cloud API Phone Number ID
-  WHATSAPP_API_VERSION          Meta Graph API version (default: v21.0)
+  WHATSAPP_API_VERSION          Meta Graph API version (default: v27.0)
   WHATSAPP_TEST_RECIPIENT       Allowlisted test recipient E.164 phone number
   WHATSAPP_APP_SECRET           Meta App Secret for X-Hub-Signature-256 HMAC validation
   WHATSAPP_WEBHOOK_VERIFY_TOKEN Secret token for GET /webhook verification handshake`)
@@ -81,6 +81,8 @@ func runSendTest(args []string, logger *slog.Logger, out io.Writer) error {
 	mockMode := fs.Bool("mock", false, "Run in local mock mode without calling Meta Graph API")
 	to := fs.String("to", strings.TrimSpace(os.Getenv("WHATSAPP_TEST_RECIPIENT")), "Recipient E.164 phone number")
 	message := fs.String("message", "Tevvit WhatsApp Cloud API PoC test message. No action required.", "Test text message body")
+	templateName := fs.String("template", "hello_world", "Approved Meta template name; set empty to send text inside an open service window")
+	lang := fs.String("lang", "en_US", "Meta template language code")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -117,7 +119,12 @@ func runSendTest(args []string, logger *slog.Logger, out io.Writer) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 
-	res, err := client.SendTextTestMessage(ctx, *to, *message)
+	var res whatsapp.SendResult
+	if strings.TrimSpace(*templateName) != "" {
+		res, err = client.SendTemplateMessage(ctx, *to, *templateName, *lang)
+	} else {
+		res, err = client.SendTextTestMessage(ctx, *to, *message)
+	}
 	if err != nil {
 		return err
 	}

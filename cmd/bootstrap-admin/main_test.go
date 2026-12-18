@@ -90,3 +90,19 @@ func TestHashAdminPassword_Argon2id(t *testing.T) {
 		t.Fatalf("Verify() = (%v, %v), want (true, nil)", ok, err)
 	}
 }
+
+func TestValidateBootstrapConfig_FirstAdminAllowsProduction(t *testing.T) {
+	cfg := bootstrapConfig{
+		AppEnv:      "production",
+		DatabaseURL: "postgres://user:pass@localhost:5432/tevvit?sslmode=disable",
+		Email:       " Founder@Tevvit.com ",
+		Password:    "StrongProdPass!2026",
+		FirstAdmin:  true,
+	}
+	if err := validateBootstrapConfig(&cfg); err != nil {
+		t.Fatalf("first-admin in production should validate, got %v", err)
+	}
+	if cfg.Email != "founder@tevvit.com" {
+		t.Fatalf("email not normalized: %q", cfg.Email)
+	}
+}

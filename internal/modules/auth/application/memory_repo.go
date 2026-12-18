@@ -2,6 +2,7 @@ package application
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"sync"
 	"time"
@@ -192,6 +193,18 @@ func (r *InMemorySessionRepository) FindByRefreshTokenHash(_ context.Context, ha
 	return &cp, nil
 }
 
+func (r *InMemorySessionRepository) TouchActivity(_ context.Context, sessionID string, now time.Time, idleTimeout time.Duration) (bool, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	s, ok := r.byID[sessionID]
+	if !ok || s.ExpiryError(now, domain.SessionPolicy{IdleTimeout: idleTimeout}) != nil || s.RotatedAt != nil || s.RevokedAt != nil {
+		return false, nil
+	}
+	s.LastActivityAt = now.UTC()
+	r.byID[sessionID] = s
+	return true, nil
+}
+
 // Rotate atomically marks oldSessionID as rotated and inserts newSession.
 // If oldSessionID was already rotated or revoked (concurrent replay), revokes the entire family.
 func (r *InMemorySessionRepository) Rotate(_ context.Context, oldSessionID string, rotatedAt time.Time, newSession domain.Session) error {
@@ -206,8 +219,25 @@ func (r *InMemorySessionRepository) Rotate(_ context.Context, oldSessionID strin
 		r.revokeFamilyLocked(old.TokenFamilyID, rotatedAt)
 		return domain.ErrRefreshTokenReused
 	}
+	ts := rotatedAt.UTC()
+	absoluteExpiry := old.AbsoluteExpiresAt
+	if absoluteExpiry.IsZero() {
+		absoluteExpiry = old.ExpiresAt
+	}
+	if !ts.Before(absoluteExpiry) {
+		return domain.ErrSessionAbsoluteExpired
+	}
+	if !ts.Before(old.ExpiresAt) {
+		return domain.ErrTokenExpired
+	}
+	if newSession.PolicyIdleTimeout > 0 && !ts.Before(old.LastActivityAt.Add(newSession.PolicyIdleTimeout)) {
+		return domain.ErrSessionIdleExpired
+	}
+	if !newSession.AbsoluteExpiresAt.Equal(absoluteExpiry) || newSession.TokenFamilyID != old.TokenFamilyID || newSession.PolicyKey != old.PolicyKey {
+		return errors.New("rotated session must preserve family deadline and policy")
+	}
+	newSession.LastActivityAt = old.LastActivityAt
 
-	ts := rotatedAt
 	old.RotatedAt = &ts
 	r.byID[oldSessionID] = old
 

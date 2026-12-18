@@ -55,6 +55,9 @@ type authResponse struct {
 	RefreshToken       string `json:"refresh_token,omitempty"`
 	ExpiresInSeconds   int    `json:"expires_in_seconds"`
 	MustChangePassword bool   `json:"must_change_password"`
+	SessionExpiresAt   string `json:"session_expires_at"`
+	IdleExpiresAt      string `json:"idle_expires_at"`
+	SessionPolicy      string `json:"session_policy"`
 }
 
 // Login handles POST /api/v1/auth/login.
@@ -66,18 +69,47 @@ func (h Handler) Login(w http.ResponseWriter, r *http.Request) {
 	}
 
 	res, err := h.Service.Login(r.Context(), application.LoginInput{
-		Email:          req.Email,
-		Password:       req.Password,
-		Audience:       req.Audience,
-		OrganizationID: req.OrganizationID,
+		Email:            req.Email,
+		Password:         req.Password,
+		Audience:         req.Audience,
+		OrganizationID:   req.OrganizationID,
+		SessionPolicyKey: sessionPolicyForRequest(r, req.Audience, req.ClientType),
 	})
 	if err != nil {
 		writeAuthError(w, r, err)
 		return
 	}
 
+	if res.MFAChallengeToken != "" {
+		writeJSON(w, http.StatusOK, mfaChallengeResponse{
+			MFARequired:           res.MFARequired,
+			MFAEnrollmentRequired: res.MFAEnrollmentRequired,
+			MFAChallengeToken:     res.MFAChallengeToken,
+			MFAChallengeExpiresAt: res.MFAChallengeExpiresAt.UTC().Format(time.RFC3339),
+		})
+		return
+	}
+	h.writeSession(w, r, res, req.ClientType)
+}
+
+// mfaChallengeResponse is returned by login instead of tokens when a second factor is needed.
+type mfaChallengeResponse struct {
+	MFARequired           bool   `json:"mfa_required"`
+	MFAEnrollmentRequired bool   `json:"mfa_enrollment_required"`
+	MFAChallengeToken     string `json:"mfa_challenge_token"`
+	MFAChallengeExpiresAt string `json:"mfa_challenge_expires_at"`
+}
+
+type mfaCodeRequest struct {
+	ChallengeToken string `json:"mfa_challenge_token"`
+	Code           string `json:"code"`
+	ClientType     string `json:"client_type,omitempty"`
+}
+
+// writeSession sets the session cookies and writes the token response.
+func (h Handler) writeSession(w http.ResponseWriter, r *http.Request, res application.AuthResult, clientType string) {
 	refreshCookie, csrfCookie := ResolveCookieNames(r, res.Identity.Audience)
-	if err := h.setAuthCookies(w, refreshCookie, csrfCookie, res.RefreshToken); err != nil {
+	if err := h.setAuthCookies(w, refreshCookie, csrfCookie, res.RefreshToken, res.RefreshExpiresInSeconds); err != nil {
 		writeError(w, r, http.StatusInternalServerError, "INTERNAL_ERROR", "Unable to issue session cookies.")
 		return
 	}
@@ -86,12 +118,80 @@ func (h Handler) Login(w http.ResponseWriter, r *http.Request) {
 		AccessToken:        res.AccessToken,
 		ExpiresInSeconds:   res.ExpiresInSeconds,
 		MustChangePassword: res.MustChangePassword,
+		SessionExpiresAt:   res.SessionExpiresAt.UTC().Format(time.RFC3339),
+		IdleExpiresAt:      res.IdleExpiresAt.UTC().Format(time.RFC3339),
+		SessionPolicy:      string(res.SessionPolicyKey),
 	}
-	if !strings.EqualFold(req.ClientType, "web") {
+	if !strings.EqualFold(clientType, "web") {
 		resp.RefreshToken = res.RefreshToken
 	}
-
 	writeJSON(w, http.StatusOK, resp)
+}
+
+func decodeMFARequest(w http.ResponseWriter, r *http.Request) (mfaCodeRequest, bool) {
+	var req mfaCodeRequest
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4*1024)).Decode(&req); err != nil || strings.TrimSpace(req.ChallengeToken) == "" {
+		writeError(w, r, http.StatusBadRequest, "INVALID_JSON", "Request must include mfa_challenge_token.")
+		return req, false
+	}
+	return req, true
+}
+
+// MFAVerify handles POST /api/v1/auth/mfa/verify (authenticator or recovery code).
+func (h Handler) MFAVerify(w http.ResponseWriter, r *http.Request) {
+	req, ok := decodeMFARequest(w, r)
+	if !ok {
+		return
+	}
+	res, err := h.Service.VerifyMFA(r.Context(), req.ChallengeToken, req.Code, r.Header.Get("X-Request-ID"))
+	if err != nil {
+		writeAuthError(w, r, err)
+		return
+	}
+	h.writeSession(w, r, res, req.ClientType)
+}
+
+// MFAEnroll handles POST /api/v1/auth/mfa/totp/enroll. The secret and recovery codes are shown once.
+func (h Handler) MFAEnroll(w http.ResponseWriter, r *http.Request) {
+	req, ok := decodeMFARequest(w, r)
+	if !ok {
+		return
+	}
+	enr, err := h.Service.EnrollTOTP(r.Context(), req.ChallengeToken)
+	if err != nil {
+		writeAuthError(w, r, err)
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, http.StatusOK, enr)
+}
+
+// MFAConfirm handles POST /api/v1/auth/mfa/totp/confirm: first code -> MFA enabled -> session.
+func (h Handler) MFAConfirm(w http.ResponseWriter, r *http.Request) {
+	req, ok := decodeMFARequest(w, r)
+	if !ok {
+		return
+	}
+	res, err := h.Service.ConfirmTOTP(r.Context(), req.ChallengeToken, req.Code, r.Header.Get("X-Request-ID"))
+	if err != nil {
+		writeAuthError(w, r, err)
+		return
+	}
+	h.writeSession(w, r, res, req.ClientType)
+}
+
+func sessionPolicyForRequest(r *http.Request, audience domain.Audience, clientType string) domain.SessionPolicyKey {
+	if audience == domain.AudiencePlatformAdmin {
+		return domain.SessionPolicyHQ
+	}
+	if strings.EqualFold(strings.TrimSpace(clientType), "mobile") {
+		return domain.SessionPolicyMobile
+	}
+	app := strings.ToLower(strings.TrimSpace(r.Header.Get(AppScopeHeaderName)))
+	if app == "owner-admin" || app == "owner_admin" {
+		return domain.SessionPolicyOwner
+	}
+	return domain.SessionPolicyWorkspace
 }
 
 // Refresh handles POST /api/v1/auth/refresh.
@@ -133,7 +233,7 @@ func (h Handler) Refresh(w http.ResponseWriter, r *http.Request) {
 
 	res, err := h.Service.Refresh(r.Context(), rawToken)
 	if err != nil {
-		if errors.Is(err, domain.ErrRefreshTokenReused) {
+		if errors.Is(err, domain.ErrRefreshTokenReused) || errors.Is(err, domain.ErrSessionIdleExpired) || errors.Is(err, domain.ErrSessionAbsoluteExpired) || errors.Is(err, domain.ErrTokenExpired) {
 			h.clearAuthCookies(w, scopedRefreshCookie, scopedCSRFCookie)
 		}
 		writeAuthError(w, r, err)
@@ -141,7 +241,7 @@ func (h Handler) Refresh(w http.ResponseWriter, r *http.Request) {
 	}
 
 	outRefreshCookie, outCSRFCookie := ResolveCookieNames(r, res.Identity.Audience)
-	if err := h.setAuthCookies(w, outRefreshCookie, outCSRFCookie, res.RefreshToken); err != nil {
+	if err := h.setAuthCookies(w, outRefreshCookie, outCSRFCookie, res.RefreshToken, res.RefreshExpiresInSeconds); err != nil {
 		writeError(w, r, http.StatusInternalServerError, "INTERNAL_ERROR", "Unable to rotate session cookies.")
 		return
 	}
@@ -150,6 +250,9 @@ func (h Handler) Refresh(w http.ResponseWriter, r *http.Request) {
 		AccessToken:        res.AccessToken,
 		ExpiresInSeconds:   res.ExpiresInSeconds,
 		MustChangePassword: res.MustChangePassword,
+		SessionExpiresAt:   res.SessionExpiresAt.UTC().Format(time.RFC3339),
+		IdleExpiresAt:      res.IdleExpiresAt.UTC().Format(time.RFC3339),
+		SessionPolicy:      string(res.SessionPolicyKey),
 	}
 	if !usedCookie && !strings.EqualFold(req.ClientType, "web") {
 		resp.RefreshToken = res.RefreshToken
@@ -330,15 +433,14 @@ func (h Handler) Me(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, profile)
 }
 
-func (h Handler) setAuthCookies(w http.ResponseWriter, refreshCookieName, csrfCookieName, rawRefreshToken string) error {
+func (h Handler) setAuthCookies(w http.ResponseWriter, refreshCookieName, csrfCookieName, rawRefreshToken string, maxAge int) error {
 	csrfToken, err := security.GenerateOpaqueToken(32)
 	if err != nil {
 		return err
 	}
 
-	maxAge := int(h.RefreshTTL.Seconds())
 	if maxAge <= 0 {
-		maxAge = int((7 * 24 * time.Hour).Seconds())
+		return domain.ErrSessionAbsoluteExpired
 	}
 
 	http.SetCookie(w, &http.Cookie{
@@ -405,6 +507,10 @@ func writeAuthError(w http.ResponseWriter, r *http.Request, err error) {
 		writeError(w, r, http.StatusBadRequest, "INVALID_RESET_TOKEN", "Password reset token is invalid, expired, or has already been used.")
 	case errors.Is(err, domain.ErrTokenExpired):
 		writeError(w, r, http.StatusUnauthorized, "TOKEN_EXPIRED", "Authentication token has expired.")
+	case errors.Is(err, domain.ErrSessionIdleExpired):
+		writeError(w, r, http.StatusUnauthorized, "SESSION_IDLE_EXPIRED", "Session expired after inactivity.")
+	case errors.Is(err, domain.ErrSessionAbsoluteExpired):
+		writeError(w, r, http.StatusUnauthorized, "SESSION_ABSOLUTE_EXPIRED", "Session reached its maximum lifetime.")
 	case errors.Is(err, domain.ErrRefreshTokenReused):
 		writeError(w, r, http.StatusUnauthorized, "REFRESH_TOKEN_REUSED", "Refresh token reuse detected; all sessions in family revoked.")
 	case errors.Is(err, domain.ErrInvalidToken):
@@ -413,6 +519,14 @@ func writeAuthError(w http.ResponseWriter, r *http.Request, err error) {
 		writeError(w, r, http.StatusForbidden, "AUDIENCE_MISMATCH", "Account is not authorized for this application audience.")
 	case errors.Is(err, domain.ErrForbidden):
 		writeError(w, r, http.StatusForbidden, "FORBIDDEN", "Access denied.")
+	case errors.Is(err, domain.ErrMFAChallengeInvalid):
+		writeError(w, r, http.StatusUnauthorized, "MFA_CHALLENGE_INVALID", "Two-step sign-in expired or failed too many times. Please sign in again.")
+	case errors.Is(err, domain.ErrMFACodeInvalid):
+		writeError(w, r, http.StatusUnauthorized, "MFA_CODE_INVALID", "That code is not valid. Check your authenticator app and try again.")
+	case errors.Is(err, domain.ErrMFAAlreadyEnabled):
+		writeError(w, r, http.StatusConflict, "MFA_ALREADY_ENABLED", "Two-step sign-in is already set up for this account.")
+	case errors.Is(err, domain.ErrMFAUnavailable):
+		writeError(w, r, http.StatusServiceUnavailable, "MFA_UNAVAILABLE", "Two-step sign-in is not configured on this server.")
 	case errors.Is(err, domain.ErrCSRFInvalid):
 		writeError(w, r, http.StatusForbidden, "CSRF_INVALID", "Missing or invalid CSRF token.")
 	default:

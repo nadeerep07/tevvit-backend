@@ -110,6 +110,9 @@ func setupPhaseBTestEnv(t *testing.T, adminEmails []string, allowEnvFallback boo
 			_, _ = db.ExecContext(cleanCtx, `DELETE FROM platform.subscription_agreements WHERE organization_id = $1`, orgID)
 			_, _ = db.ExecContext(cleanCtx, `DELETE FROM platform.tenant_provisioning_runs WHERE organization_id = $1`, orgID)
 			_, _ = db.ExecContext(cleanCtx, `DELETE FROM platform.organizations WHERE id = $1`, orgID)
+			// Shops with invoices cannot be deleted (financial records are immutable); retire them so
+			// fleet migrations and HQ pages skip their dropped schema.
+			_, _ = db.ExecContext(cleanCtx, `UPDATE platform.organizations SET status = 'ARCHIVED', provisioning_status = 'FAILED' WHERE id = $1`, orgID)
 		}
 		for _, email := range env.createdUserEmails {
 			_, _ = db.ExecContext(cleanCtx, `DELETE FROM platform.audit_logs WHERE actor_user_id IN (SELECT id FROM platform.users WHERE email = $1)`, email)

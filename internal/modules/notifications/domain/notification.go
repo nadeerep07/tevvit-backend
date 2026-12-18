@@ -10,6 +10,14 @@ var (
 	ErrNotificationNotFound = errors.New("notification job not found")
 	// ErrNotificationNotRetryable indicates a notification job is already completed or in flight and cannot be retried.
 	ErrNotificationNotRetryable = errors.New("notification job cannot be retried in its current status")
+	// ErrMessagesUnavailable means customer messages are not configured on this server.
+	ErrMessagesUnavailable = errors.New("customer messages are not available")
+	// ErrInvalidMessageSettings rejects an invalid settings change or message edit.
+	ErrInvalidMessageSettings = errors.New("invalid message settings")
+	// ErrMessageNotFound means the message does not exist in this organization.
+	ErrMessageNotFound = errors.New("message not found")
+	// ErrMessageNotAwaitingReview means the message was already sent or skipped.
+	ErrMessageNotAwaitingReview = errors.New("this message was already sent or skipped")
 )
 
 // NotificationFeedItem represents a tenant-scoped notification outbox entry enriched with work order reference_id.

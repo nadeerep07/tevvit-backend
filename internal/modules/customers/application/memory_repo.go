@@ -135,6 +135,7 @@ func (r *InMemoryCustomerRepository) List(_ context.Context, organizationID stri
 	}
 
 	q := strings.ToLower(strings.TrimSpace(filter.Query))
+	phoneQuery, isPhoneQuery := ParsePhoneQuery(q)
 	phoneFilter := strings.TrimSpace(filter.Phone)
 
 	matched := make([]domain.Customer, 0, len(orgCustomers))
@@ -143,8 +144,12 @@ func (r *InMemoryCustomerRepository) List(_ context.Context, organizationID stri
 			continue
 		}
 		if q != "" {
+			phoneMatch := strings.Contains(strings.ToLower(c.PhoneE164), q)
+			if isPhoneQuery {
+				phoneMatch = phoneQuery.Matches(c.PhoneE164)
+			}
 			if !strings.Contains(strings.ToLower(c.FullName), q) &&
-				!strings.Contains(strings.ToLower(c.PhoneE164), q) &&
+				!phoneMatch &&
 				!strings.Contains(strings.ToLower(c.Email), q) {
 				continue
 			}

@@ -1,0 +1,7 @@
+[Unit]
+Description=Tevvit PostgreSQL backup to S3
+After=tevvit.service
+
+[Service]
+Type=oneshot
+ExecStart=/opt/tevvit/deploy/scripts/backup.sh

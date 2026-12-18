@@ -122,6 +122,44 @@ go run ./cmd/migrate up
 go run ./cmd/migrate status
 ```
 
+### 4.3 Safe procedure for regular `tevvit_dev` (documented, not executed for T-402)
+
+T-402 migrations `00004_preserve_handover_type.sql` and `00005_persist_inspection_reason.sql` have only been applied to the disposable `tevvit_t402` database. Apply them to the regular development fleet only in a separately scheduled maintenance step after reviewing the target and backup. The fleet `up` command applies pending platform and tenant migrations to registered tenants; do not hand-edit tenant schemas or run broad QA cleanup.
+
+1. Set `TEVVIT_DEV_DATABASE_URL` from the local development `.env` without printing or committing it. Confirm the target explicitly before any migration command:
+
+   ```bash
+   psql "$TEVVIT_DEV_DATABASE_URL" -X -Atc "SELECT current_database(), inet_server_addr(), inet_server_port();"
+   ```
+
+   Proceed only if it reports the intended local `tevvit_dev` database and local server. Stop if the database name, host, or port differs.
+
+2. Create and verify a custom-format backup outside the repository. Use the local URL and retain the backup until post-migration verification is complete:
+
+   ```bash
+   pg_dump --format=custom --file="$TMPDIR/tevvit_dev-before-t402-migrations.dump" "$TEVVIT_DEV_DATABASE_URL"
+   pg_restore --list "$TMPDIR/tevvit_dev-before-t402-migrations.dump" >/dev/null
+   ```
+
+3. Inspect what is pending without applying DDL, and record the current migration status:
+
+   ```bash
+   cd tevvit-backend
+   DATABASE_URL="$TEVVIT_DEV_DATABASE_URL" go run ./cmd/migrate status
+   DATABASE_URL="$TEVVIT_DEV_DATABASE_URL" go run ./cmd/migrate up --dry-run
+   ```
+
+   Confirm the dry-run targets only the intended local platform and registered tenant schemas and includes the expected tenant versions. If unexpected organizations/schemas are listed, stop for review.
+
+4. After the target, backup, and dry-run have been reviewed, apply through the fleet migrator and verify its recorded state:
+
+   ```bash
+   DATABASE_URL="$TEVVIT_DEV_DATABASE_URL" go run ./cmd/migrate up
+   DATABASE_URL="$TEVVIT_DEV_DATABASE_URL" go run ./cmd/migrate status
+   ```
+
+   Confirm tenant migration versions and inspect that each migrated tenant has the expanded handover constraint and nullable `work_order_inspections.reason` column. Do not use `make test-integration` as a migration command; it runs integration tests with destructive per-test cleanup. This procedure is guidance only: **it was not executed against `tevvit_dev` for T-402**.
+
 ---
 
 ## 5. Run the 16-Scenario Real PostgreSQL Integration Suite

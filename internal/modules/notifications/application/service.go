@@ -17,8 +17,10 @@ type NotificationRepository interface {
 
 // Service exposes tenant notification feed listing and idempotent retry operations.
 type Service struct {
-	repo NotificationRepository
-	now  func() time.Time
+	repo     NotificationRepository
+	now      func() time.Time
+	messages MessageStore
+	msgDeps  MessageDeps
 }
 
 // NewService constructs a notifications application service.

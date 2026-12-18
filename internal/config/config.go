@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/tevvit/tevvit-backend/internal/modules/auth/domain"
 	"github.com/tevvit/tevvit-backend/internal/platform/netiputil"
 )
 
@@ -30,6 +31,7 @@ type Config struct {
 	JWTSecret                    string
 	AccessTokenTTL               time.Duration
 	RefreshTokenTTL              time.Duration
+	SessionPolicies              domain.SessionPolicies
 	AuthResetTokenTTL            time.Duration
 	AppPublicWebURL              string
 	SMTPHost                     string
@@ -43,6 +45,8 @@ type Config struct {
 	CloudinaryUploadBaseURL      string
 	CloudinaryDeliveryBaseURL    string
 	CloudinarySignatureAlgorithm string
+	CloudinaryUploadPreset       string
+	MFAEncryptionKey             string
 	CookieSecure                 bool
 	CORSAllowedOrigins           []string
 	TrustedProxies               []string
@@ -79,6 +83,11 @@ func Load() (Config, error) {
 		}
 	}
 
+	sessionPolicies, err := loadSessionPolicies()
+	if err != nil {
+		return Config{}, err
+	}
+
 	cfg := Config{
 		AppEnv:                       appEnv,
 		LogLevel:                     getEnv("LOG_LEVEL", "info"),
@@ -93,7 +102,8 @@ func Load() (Config, error) {
 		StorageProvider:              strings.ToLower(getEnv("STORAGE_PROVIDER", "mock")),
 		JWTSecret:                    jwtSecret,
 		AccessTokenTTL:               parseDuration("ACCESS_TOKEN_TTL", 15*time.Minute),
-		RefreshTokenTTL:              parseDuration("REFRESH_TOKEN_TTL", 7*24*time.Hour),
+		RefreshTokenTTL:              parseDuration("REFRESH_TOKEN_TTL", 12*time.Hour),
+		SessionPolicies:              sessionPolicies,
 		AuthResetTokenTTL:            parseDuration("AUTH_RESET_TOKEN_TTL", 15*time.Minute),
 		AppPublicWebURL:              publicWebURL,
 		SMTPHost:                     strings.TrimSpace(os.Getenv("SMTP_HOST")),
@@ -107,6 +117,8 @@ func Load() (Config, error) {
 		CloudinaryUploadBaseURL:      strings.TrimRight(strings.TrimSpace(os.Getenv("CLOUDINARY_UPLOAD_BASE_URL")), "/"),
 		CloudinaryDeliveryBaseURL:    strings.TrimRight(strings.TrimSpace(os.Getenv("CLOUDINARY_DELIVERY_BASE_URL")), "/"),
 		CloudinarySignatureAlgorithm: strings.ToLower(getEnv("CLOUDINARY_SIGNATURE_ALGORITHM", "sha1")),
+		CloudinaryUploadPreset:       strings.TrimSpace(os.Getenv("CLOUDINARY_UPLOAD_PRESET")),
+		MFAEncryptionKey:             strings.TrimSpace(os.Getenv("MFA_ENCRYPTION_KEY")),
 		CookieSecure:                 parseBool("COOKIE_SECURE", appEnv != "local"),
 		CORSAllowedOrigins:           corsOrigins,
 		TrustedProxies:               parsePlainCSV("TRUSTED_PROXIES"),
@@ -116,6 +128,11 @@ func Load() (Config, error) {
 		return Config{}, err
 	}
 	return cfg, nil
+}
+
+// RequirePlatformMFA reports whether every HQ admin must use two-step sign-in.
+func (c Config) RequirePlatformMFA() bool {
+	return c.AppEnv == "staging" || c.AppEnv == "production"
 }
 
 // Validate enforces fail-fast configuration safety.
@@ -135,6 +152,11 @@ func (c Config) Validate() error {
 	}
 	if c.RefreshTokenTTL <= 0 {
 		return errors.New("REFRESH_TOKEN_TTL must be positive")
+	}
+	if c.SessionPolicies != nil {
+		if err := c.SessionPolicies.Validate(); err != nil {
+			return fmt.Errorf("invalid session policy configuration: %w", err)
+		}
 	}
 	if c.AuthResetTokenTTL < 0 {
 		return errors.New("AUTH_RESET_TOKEN_TTL must be positive")
@@ -176,12 +198,22 @@ func (c Config) Validate() error {
 		return errors.New("JWT_SECRET must not be empty")
 	}
 
+	if c.AppEnv == "staging" || c.AppEnv == "production" {
+		// SEC-T401-01: HQ admins must use two-step sign-in outside local development.
+		if len(c.MFAEncryptionKey) != 64 {
+			return errors.New("MFA_ENCRYPTION_KEY (64 hex characters) is required in staging and production")
+		}
+	}
+
 	if c.AppEnv == "production" {
 		if strings.TrimSpace(c.DatabaseURL) == "" {
 			return errors.New("DATABASE_URL is required in production")
 		}
 		if c.WhatsAppProvider == "mock" || emailProv == "mock" || storageProv == "mock" {
 			return errors.New("mock providers are forbidden in production")
+		}
+		if storageProv == "cloudinary" && (c.CloudinaryCloudName == "" || c.CloudinaryAPIKey == "" || c.CloudinaryAPISecret == "") {
+			return errors.New("CLOUDINARY_CLOUD_NAME, CLOUDINARY_API_KEY and CLOUDINARY_API_SECRET are required when STORAGE_PROVIDER=cloudinary in production")
 		}
 	}
 
@@ -190,6 +222,40 @@ func (c Config) Validate() error {
 	}
 
 	return nil
+}
+
+func loadSessionPolicies() (domain.SessionPolicies, error) {
+	policies := domain.DefaultSessionPolicies()
+	prefixes := map[domain.SessionPolicyKey]string{
+		domain.SessionPolicyHQ:        "SESSION_HQ",
+		domain.SessionPolicyOwner:     "SESSION_OWNER_ADMIN",
+		domain.SessionPolicyWorkspace: "SESSION_WORKSPACE",
+		domain.SessionPolicyMobile:    "SESSION_MOBILE",
+	}
+	for key, prefix := range prefixes {
+		policy := policies[key]
+		for _, setting := range []struct {
+			name string
+			dst  *time.Duration
+		}{
+			{name: prefix + "_ACCESS_TOKEN_TTL", dst: &policy.AccessTokenTTL},
+			{name: prefix + "_IDLE_TIMEOUT", dst: &policy.IdleTimeout},
+			{name: prefix + "_ABSOLUTE_TIMEOUT", dst: &policy.AbsoluteTimeout},
+		} {
+			if raw := strings.TrimSpace(os.Getenv(setting.name)); raw != "" {
+				value, err := time.ParseDuration(raw)
+				if err != nil || value <= 0 {
+					return nil, fmt.Errorf("%s must be a positive Go duration", setting.name)
+				}
+				*setting.dst = value
+			}
+		}
+		policies[key] = policy
+	}
+	if err := policies.Validate(); err != nil {
+		return nil, err
+	}
+	return policies, nil
 }
 
 // ListenAddr returns host:port for net/http.Server.

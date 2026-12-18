@@ -27,6 +27,8 @@ type confirmAttachmentRequest struct {
 	MIMEType        string `json:"mime_type"`
 	BytesSize       int64  `json:"bytes_size"`
 	SizeBytes       int64  `json:"size_bytes"`
+	Version         int64  `json:"version"`
+	Signature       string `json:"signature"`
 }
 
 type attachmentDTO struct {
@@ -130,6 +132,8 @@ func (h Handler) ConfirmAttachment(w http.ResponseWriter, r *http.Request) {
 		MIMEType:        req.MIMEType,
 		BytesSize:       bytesSize,
 		UploadedBy:      id.UserID,
+		Version:         req.Version,
+		Signature:       req.Signature,
 	})
 	if err != nil {
 		writeWorkOrderError(w, r, err)

@@ -744,6 +744,8 @@ func (r *OutboxRepo) RetryByID(ctx context.Context, organizationID, notification
 			var env outboxPayloadEnvelope
 			if json.Unmarshal(rawPayload, &env) == nil {
 				env.Status = string(outbox.StatusPending)
+				// The retry gets a new message id; late callbacks for the old one must not match.
+				env.ProviderMessageID = ""
 				if b, mErr := json.Marshal(env); mErr == nil {
 					updatedPayload = string(b)
 				}
@@ -757,7 +759,9 @@ func (r *OutboxRepo) RetryByID(ctx context.Context, organizationID, notification
 				last_error = NULL,
 				next_attempt_at = $2,
 				updated_at = $2,
-				payload_json = $3::jsonb
+				payload_json = $3::jsonb,
+				delivery_status = NULL,
+				delivery_updated_at = NULL
 			WHERE id = $1
 		`, item.ID, ts, updatedPayload); err != nil {
 			return fmt.Errorf("reset notification outbox job to pending: %w", err)

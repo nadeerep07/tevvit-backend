@@ -3,6 +3,7 @@ package application
 import (
 	"context"
 	"crypto/rand"
+	"encoding/json"
 	"fmt"
 	"slices"
 	"strings"
@@ -13,7 +14,7 @@ import (
 
 // SubscriptionRepository defines consumer-side persistence for versioned subscription agreements.
 type SubscriptionRepository interface {
-	Create(ctx context.Context, agreement domain.SubscriptionAgreement) error
+	Create(ctx context.Context, agreement domain.SubscriptionAgreement) (domain.SubscriptionAgreement, error)
 	GetLatestByOrganization(ctx context.Context, organizationID string) (*domain.SubscriptionAgreement, error)
 	ListByOrganization(ctx context.Context, organizationID string) ([]domain.SubscriptionAgreement, error)
 }
@@ -39,6 +40,7 @@ type CreateAgreementInput struct {
 	CustomTerms                string
 	InternalNotes              string
 	CreatedBy                  string
+	IdempotencyKey             string
 }
 
 // Service manages individually negotiated custom subscription agreements and entitlement resolution.
@@ -72,15 +74,6 @@ func (s *Service) CreateAgreement(ctx context.Context, in CreateAgreementInput) 
 	orgID := strings.TrimSpace(in.OrganizationID)
 	if orgID == "" {
 		return domain.SubscriptionAgreement{}, fmt.Errorf("%w: organization_id is required", domain.ErrInvalidAgreement)
-	}
-
-	latest, err := s.repo.GetLatestByOrganization(ctx, orgID)
-	if err != nil {
-		return domain.SubscriptionAgreement{}, err
-	}
-	nextVersion := 1
-	if latest != nil {
-		nextVersion = latest.Version + 1
 	}
 
 	now := s.now().UTC()
@@ -130,7 +123,7 @@ func (s *Service) CreateAgreement(ctx context.Context, in CreateAgreementInput) 
 	ag := domain.SubscriptionAgreement{
 		ID:                         id,
 		OrganizationID:             orgID,
-		Version:                    nextVersion,
+		Version:                    1, // The repository assigns versions while locking the organization row.
 		PlanName:                   strings.TrimSpace(in.PlanName),
 		Status:                     status,
 		BillingInterval:            in.BillingInterval,
@@ -150,17 +143,25 @@ func (s *Service) CreateAgreement(ctx context.Context, in CreateAgreementInput) 
 		CustomTerms:                strings.TrimSpace(in.CustomTerms),
 		InternalNotes:              strings.TrimSpace(in.InternalNotes),
 		CreatedBy:                  strings.TrimSpace(in.CreatedBy),
+		IdempotencyKey:             strings.TrimSpace(in.IdempotencyKey),
 		CreatedAt:                  now,
 	}
 
 	if err := ag.Validate(); err != nil {
 		return domain.SubscriptionAgreement{}, err
 	}
+	if ag.IdempotencyKey != "" && len(ag.IdempotencyKey) > 128 {
+		return domain.SubscriptionAgreement{}, fmt.Errorf("%w: idempotency key is too long", domain.ErrInvalidAgreement)
+	}
+	if _, err := json.Marshal(ag.FeatureFlags); err != nil {
+		return domain.SubscriptionAgreement{}, fmt.Errorf("%w: invalid feature flags", domain.ErrInvalidAgreement)
+	}
 
-	if err := s.repo.Create(ctx, ag); err != nil {
+	created, err := s.repo.Create(ctx, ag)
+	if err != nil {
 		return domain.SubscriptionAgreement{}, err
 	}
-	return ag, nil
+	return created, nil
 }
 
 // GetActiveAgreement returns the latest versioned subscription agreement for an organization.

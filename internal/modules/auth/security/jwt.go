@@ -37,10 +37,20 @@ type JWTClaims struct {
 
 // JWTSigner issues and verifies HS256 JWT access tokens using Go stdlib crypto only.
 type JWTSigner struct {
-	secret    []byte
-	issuer    string
-	accessTTL time.Duration
-	now       func() time.Time
+	secret       []byte
+	issuer       string
+	accessTTL    time.Duration
+	accessTTLFor func(domain.Identity) time.Duration
+	now          func() time.Time
+}
+
+// WithAccessTokenTTLResolver selects the access-token lifetime from the authenticated
+// session policy. A non-positive resolver result falls back to the constructor TTL.
+func (s *JWTSigner) WithAccessTokenTTLResolver(resolve func(domain.Identity) time.Duration) *JWTSigner {
+	if resolve != nil {
+		s.accessTTLFor = resolve
+	}
+	return s
 }
 
 // NewJWTSigner creates an HS256 JWT signer with the given HMAC secret and access token TTL.
@@ -73,8 +83,15 @@ func (s *JWTSigner) Issue(identity domain.Identity) (string, int, error) {
 		return "", 0, domain.ErrInvalidToken
 	}
 
+	ttl := s.accessTTL
+	if s.accessTTLFor != nil {
+		if resolved := s.accessTTLFor(identity); resolved > 0 {
+			ttl = resolved
+		}
+	}
+
 	now := s.now().UTC()
-	exp := now.Add(s.accessTTL)
+	exp := now.Add(ttl)
 
 	headerBytes, err := json.Marshal(jwtHeader{
 		Alg: jwtAlgHS256,
@@ -105,7 +122,7 @@ func (s *JWTSigner) Issue(identity domain.Identity) (string, int, error) {
 	sig := s.sign(signingInput)
 	sigB64 := base64.RawURLEncoding.EncodeToString(sig)
 
-	return signingInput + "." + sigB64, int(s.accessTTL.Seconds()), nil
+	return signingInput + "." + sigB64, int(ttl.Seconds()), nil
 }
 
 // Verify strictly validates an HS256 JWT signature, header, issuer, claims, and expiration.

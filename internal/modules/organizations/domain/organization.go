@@ -257,6 +257,20 @@ type PlatformAuditLog struct {
 	CreatedAt            time.Time
 }
 
+// AuditLogFilter narrows the HQ global audit log. Empty fields match everything.
+type AuditLogFilter struct {
+	Action         string
+	ActorEmail     string // case-insensitive substring
+	OrganizationID string
+	ResourceID     string
+	Result         string
+	From, To       time.Time
+	// BeforeCreatedAt/BeforeID continue a page (keyset pagination on created_at DESC, id DESC).
+	BeforeCreatedAt time.Time
+	BeforeID        string
+	Limit           int
+}
+
 // Validate enforces invariants on an Organization record.
 func (o Organization) Validate() error {
 	if strings.TrimSpace(o.ID) == "" {

@@ -1,0 +1,110 @@
+name: Deploy — Production
+
+# Merges to main deploy the backend and the three web apps (tevvit-web main) to the AWS server.
+# The job uses the GitHub "production" environment: add yourself as a required reviewer in
+# Settings > Environments > production so each deploy waits for approval.
+# AWS access is short-lived via OIDC (role tevvit-github-deploy); no AWS keys are stored in GitHub.
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      rollback_tag:
+        description: "Re-install this earlier release tag instead of building (leave empty to deploy main)"
+        required: false
+        default: ""
+
+concurrency:
+  group: production-deploy
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  backend-ci:
+    if: github.event.inputs.rollback_tag == ''
+    uses: ./.github/workflows/ci.yml
+
+  deploy:
+    needs: backend-ci
+    if: always() && (needs.backend-ci.result == 'success' || github.event.inputs.rollback_tag != '')
+    runs-on: ubuntu-latest
+    environment: production
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      AWS_REGION: ap-south-1
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: tevvit-backend
+
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::548545900127:role/tevvit-github-deploy
+          aws-region: ap-south-1
+
+      - name: Roll back to an earlier release
+        if: github.event.inputs.rollback_tag != ''
+        working-directory: tevvit-backend
+        run: infrastructure/aws/rollback.sh "${{ github.event.inputs.rollback_tag }}"
+
+      - uses: actions/checkout@v4
+        if: github.event.inputs.rollback_tag == ''
+        with:
+          repository: nadeerep07/tevvit-web
+          ref: main
+          path: tevvit-web
+          # Fine-grained token with read-only "Contents" access to tevvit-web.
+          token: ${{ secrets.TEVVIT_WEB_READ_TOKEN }}
+
+      - uses: pnpm/action-setup@v4
+        if: github.event.inputs.rollback_tag == ''
+        with:
+          version: 10.22.0
+          package_json_file: tevvit-web/package.json
+
+      - uses: actions/setup-node@v4
+        if: github.event.inputs.rollback_tag == ''
+        with:
+          node-version: '22'
+          cache: pnpm
+          cache-dependency-path: tevvit-web/pnpm-lock.yaml
+
+      - name: Verify web apps (typecheck, unit tests)
+        if: github.event.inputs.rollback_tag == ''
+        working-directory: tevvit-web
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm typecheck
+          # pnpm lint is skipped: the web apps have no ESLint setup yet (next lint stops at an interactive prompt).
+          pnpm test
+
+      - name: Enable Arm emulation for the web image builds
+        if: github.event.inputs.rollback_tag == ''
+        uses: docker/setup-qemu-action@v3
+        with:
+          platforms: arm64
+
+      - name: Build, upload and install release
+        if: github.event.inputs.rollback_tag == ''
+        working-directory: tevvit-backend
+        env:
+          TEVVIT_WEB_DIR: ${{ github.workspace }}/tevvit-web
+        run: infrastructure/aws/release.sh "$(date -u +%Y%m%d%H%M)-${GITHUB_SHA::7}"
+
+      - name: Smoke test live endpoints
+        run: |
+          set -e
+          for i in $(seq 1 18); do
+            [ "$(curl -s -o /dev/null -w '%{http_code}' https://api.tevvit.com/readyz)" = 200 ] && break
+            sleep 10
+          done
+          for url in https://api.tevvit.com/readyz https://web.tevvit.com/ https://business.tevvit.com/ https://hq.tevvit.com/; do
+            code=$(curl -s -o /dev/null -w '%{http_code}' -A "Mozilla/5.0 (tevvit-deploy-smoke)" "$url")
+            echo "$url -> $code"
+            [ "$code" = 200 ]
+          done

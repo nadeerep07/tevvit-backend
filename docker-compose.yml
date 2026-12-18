@@ -11,7 +11,6 @@ services:
       - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
     volumes:
       - tevvit_pgdata:/var/lib/postgresql/data
-      - ./infrastructure/docker/postgres-init.sql:/docker-entrypoint-initdb.d/01-init.sql:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_ADMIN_USER:-tevvit_admin} -d ${POSTGRES_DB:-tevvit_dev}"]
       interval: 5s

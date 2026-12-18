@@ -3,6 +3,8 @@
 > **Authority**: Primary visual specification for Tevvit web applications (`apps/shop-web`, `apps/owner-admin`, `apps/super-admin`), comparing every approved Google Stitch reference in `references/stitch-designs/stitch_tevvit_service_operations_platform/` against the live Phase B.2 codebase.  
 > **Rule**: Technical responsiveness (zero horizontal overflow) and passing builds do **NOT** constitute design fidelity. Every mobile view below must reproduce its Stitch design composition using real authorized data before **Phase C** can be accepted.
 
+**Evidence freshness:** Phase C Playwright screenshots and viewport results referenced below are historical evidence from 2026-12-12. The permanent runner is tracked at `tevvit-web/apps/shop-web/e2e/`; this checkout has not yet re-executed visual/browser acceptance. See the current T-402 handoff for verified and blocked gates.
+
 ---
 
 ## 1. Tevvit Workspace (`apps/shop-web`, `:3000`, `app.tevvit.com`) — Mobile & Responsive Screens
