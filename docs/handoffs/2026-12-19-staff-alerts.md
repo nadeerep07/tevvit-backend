@@ -1,6 +1,6 @@
 # Customer changed their mind, and phone alerts for staff (2026-12-19)
 
-Status: `Tested`, not deployed. No commit, push or release yet.
+Status: `Deployed` in build 202612192347. Delivery to a real phone is not yet verified.
 
 ## What changed
 - **Second answer to a price.** The first answer still counts and the order does not change. If the customer then taps the other button (WhatsApp or tracking page), the shop gets a red notice on the Workspace home page and inside the order, with a call link and "Done". The customer is told that the shop has been informed (English/Arabic). A new price, or going back to the first answer, closes the notice.
