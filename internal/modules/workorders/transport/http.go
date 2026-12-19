@@ -82,6 +82,7 @@ type createWorkOrderRequest struct {
 	WhatsAppMode         domain.WhatsAppMode `json:"whatsapp_mode"`
 	AssignedTechnicianID string              `json:"assigned_technician_id"`
 	CustomFields         map[string]any      `json:"custom_fields"`
+	PromisedOn           string              `json:"promised_on"`
 }
 
 type transitionWorkOrderRequest struct {
@@ -105,6 +106,7 @@ type workOrderDTO struct {
 	CategoryID           string               `json:"category_id"`
 	ItemName             string               `json:"item_name"`
 	AssignedTechnicianID *string              `json:"assigned_technician_id"`
+	PromisedOn           *string              `json:"promised_on"`
 	CreatedAt            string               `json:"created_at"`
 	UpdatedAt            string               `json:"updated_at"`
 }
@@ -315,6 +317,7 @@ func (h Handler) CreateWorkOrder(w http.ResponseWriter, r *http.Request) {
 		WhatsAppMode:         req.WhatsAppMode,
 		AssignedTechnicianID: req.AssignedTechnicianID,
 		CustomFields:         req.CustomFields,
+		PromisedOn:           req.PromisedOn,
 		ActorUserID:          id.UserID,
 		IdempotencyKey:       strings.TrimSpace(r.Header.Get("Idempotency-Key")),
 	})
@@ -550,6 +553,7 @@ func toWorkOrderDTO(wo domain.WorkOrder, customerName string) workOrderDTO {
 		CategoryID:           wo.CategoryID,
 		ItemName:             wo.ItemName,
 		AssignedTechnicianID: nullableString(wo.AssignedTechnicianID),
+		PromisedOn:           nullableString(wo.PromisedOn),
 		CreatedAt:            wo.CreatedAt.UTC().Format(time.RFC3339),
 		UpdatedAt:            wo.UpdatedAt.UTC().Format(time.RFC3339),
 	}
@@ -583,6 +587,8 @@ func writeWorkOrderError(w http.ResponseWriter, r *http.Request, err error) {
 		writeError(w, r, http.StatusConflict, "QUOTATION_NOT_DECIDABLE", err.Error())
 	case errors.Is(err, domain.ErrHandoverAlreadyRecorded):
 		writeError(w, r, http.StatusConflict, "HANDOVER_ALREADY_RECORDED", err.Error())
+	case errors.Is(err, domain.ErrPromisedDateLocked):
+		writeError(w, r, http.StatusConflict, "PROMISED_DATE_LOCKED", "The work on this order is finished, so the date can no longer be changed.")
 	case errors.Is(err, domain.ErrInvalidTransition):
 		writeError(w, r, http.StatusConflict, "INVALID_TRANSITION", err.Error())
 	case errors.Is(err, domain.ErrDuplicateCategoryCode):

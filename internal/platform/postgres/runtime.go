@@ -21,6 +21,7 @@ import (
 	orgdomain "github.com/tevvit/tevvit-backend/internal/modules/organizations/domain"
 	payapp "github.com/tevvit/tevvit-backend/internal/modules/payments/application"
 	paydomain "github.com/tevvit/tevvit-backend/internal/modules/payments/domain"
+	reportsapp "github.com/tevvit/tevvit-backend/internal/modules/reports/application"
 	subapp "github.com/tevvit/tevvit-backend/internal/modules/subscriptions/application"
 	subdomain "github.com/tevvit/tevvit-backend/internal/modules/subscriptions/domain"
 	trackapp "github.com/tevvit/tevvit-backend/internal/modules/tracking/application"
@@ -297,7 +298,7 @@ func BuildAPIRuntime(db *sql.DB, cfg RuntimeConfig, logger *slog.Logger) (*Runti
 			return ""
 		},
 		TrackingLink: func(ctx context.Context, orgID, workOrderID, actorUserID string) (string, error) {
-			link, err := trackSvc.CreateOrRotateTrackingLink(ctx, orgID, workOrderID, actorUserID)
+			link, err := trackSvc.AddTrackingLink(ctx, orgID, workOrderID, actorUserID)
 			return link.TrackURL, err
 		},
 		AutoSendAvailable: cfg.WhatsAppAutoSend,
@@ -306,6 +307,14 @@ func BuildAPIRuntime(db *sql.DB, cfg RuntimeConfig, logger *slog.Logger) (*Runti
 		Logger:            logger,
 	})
 	woSvc.SetEventNotifier(httpserver.WorkOrderMessageNotifier{Messages: notifSvc})
+
+	reportsSvc := reportsapp.NewService(NewReportsRepo(starter, resolver.ResolveSchema), func(ctx context.Context, orgID string) (reportsapp.ShopSettings, error) {
+		org, err := orgSvc.GetOrganization(ctx, orgID)
+		if err != nil {
+			return reportsapp.ShopSettings{}, err
+		}
+		return reportsapp.ShopSettings{Timezone: org.Timezone, Currency: org.CurrencyCode}, nil
+	}, nil)
 
 	opsRepo, err := NewPlatformOpsRepo(db)
 	if err != nil {
@@ -325,6 +334,7 @@ func BuildAPIRuntime(db *sql.DB, cfg RuntimeConfig, logger *slog.Logger) (*Runti
 		CustomerService:     custSvc,
 		WorkOrderService:    woSvc,
 		PaymentService:      paySvc,
+		ReportsService:      reportsSvc,
 		TrackingService:     trackSvc,
 		NotificationService: notifSvc,
 		MediaStorage:        mediaStorage,

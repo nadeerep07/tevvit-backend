@@ -742,13 +742,13 @@ func (r *WorkOrderRepo) Create(ctx context.Context, organizationID string, wo wo
 				status, payment_status, whatsapp_mode,
 				item_name, brand, model, serial_number, reported_issue, notes,
 				custom_fields, agreed_amount_minor, currency_code, version,
-				created_by, created_at, updated_at
+				created_by, created_at, updated_at, promised_on, status_changed_at
 			) VALUES (
 				$1, $2, $3, $4, $5,
 				$6, $7, $8,
 				$9, $10, $11, $12, $13, $14,
 				$15::jsonb, $16, $17, $18,
-				$19, $20, $21
+				$19, $20, $21, NULLIF($22::text, '')::date, $20
 			)
 		`,
 			wo.ID,
@@ -772,6 +772,7 @@ func (r *WorkOrderRepo) Create(ctx context.Context, organizationID string, wo wo
 			uuidOrZero(wo.CreatedBy),
 			wo.CreatedAt.UTC(),
 			wo.UpdatedAt.UTC(),
+			wo.PromisedOn,
 		)
 	})
 	if err != nil {
@@ -790,7 +791,8 @@ func (r *WorkOrderRepo) GetByID(ctx context.Context, organizationID, workOrderID
 				w.item_name, w.brand, w.model, w.serial_number, w.reported_issue, w.notes,
 				w.custom_fields, w.agreed_amount_minor,
 				COALESCE((SELECT SUM(p.amount_minor) FROM payments p WHERE p.work_order_id = w.id), 0) AS paid_amount_minor,
-				w.currency_code, w.version, w.created_by::text, w.created_at, w.updated_at
+				w.currency_code, w.version, w.created_by::text, w.created_at, w.updated_at,
+				COALESCE(to_char(w.promised_on, 'YYYY-MM-DD'), '')
 			FROM work_orders w
 			WHERE w.id = $1
 		`, workOrderID), organizationID)
@@ -834,6 +836,8 @@ func (r *WorkOrderRepo) UpdateWithVersion(ctx context.Context, organizationID st
 				custom_fields = $13::jsonb,
 				agreed_amount_minor = $14,
 				currency_code = $15,
+				promised_on = NULLIF($17::text, '')::date,
+				status_changed_at = CASE WHEN status <> $4 THEN $16 ELSE status_changed_at END,
 				version = version + 1,
 				updated_at = $16
 			WHERE id = $1 AND version = $2
@@ -855,6 +859,7 @@ func (r *WorkOrderRepo) UpdateWithVersion(ctx context.Context, organizationID st
 			wo.AgreedAmountMinor,
 			strings.ToUpper(strings.TrimSpace(wo.CurrencyCode)),
 			wo.UpdatedAt.UTC(),
+			wo.PromisedOn,
 		).Scan(&updatedID)
 		if isNoRows(err) {
 			var existingID string
@@ -953,7 +958,8 @@ func (r *WorkOrderRepo) List(ctx context.Context, organizationID string, filter 
 				w.item_name, w.brand, w.model, w.serial_number, w.reported_issue, w.notes,
 				w.custom_fields, w.agreed_amount_minor,
 				COALESCE((SELECT SUM(p.amount_minor) FROM payments p WHERE p.work_order_id = w.id), 0) AS paid_amount_minor,
-				w.currency_code, w.version, w.created_by::text, w.created_at, w.updated_at
+				w.currency_code, w.version, w.created_by::text, w.created_at, w.updated_at,
+				COALESCE(to_char(w.promised_on, 'YYYY-MM-DD'), '')
 			FROM work_orders w
 		`
 		if len(conds) > 0 {
@@ -1093,6 +1099,7 @@ func scanWorkOrderRow(row tenant.Row, organizationID string) (wodomain.WorkOrder
 		&wo.CreatedBy,
 		&wo.CreatedAt,
 		&wo.UpdatedAt,
+		&wo.PromisedOn,
 	); err != nil {
 		return wodomain.WorkOrder{}, err
 	}

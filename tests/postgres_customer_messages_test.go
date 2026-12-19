@@ -181,8 +181,9 @@ func TestPGCustomerMessages_AskFirstFlow(t *testing.T) {
 	if ready == nil || !strings.Contains(ready.Text, "is ready for collection at Fix It Shop") {
 		t.Fatalf("ready message: %+v", ready)
 	}
-	if n := len(shop.messages("status=AWAITING_REVIEW")); n != 3 {
-		t.Fatalf("to-send list = %d, want 3", n)
+	// Only the message that still fits the order is offered.
+	if n := len(shop.messages("status=AWAITING_REVIEW")); n != 1 {
+		t.Fatalf("to-send list = %d, want 1", n)
 	}
 
 	// Nothing reaches the delivery worker without approval.
@@ -310,4 +311,113 @@ func TestPGCustomerMessages_WorkOrderChoice(t *testing.T) {
 	if rec := byEvent(shop.messages("work_order_id="+manual), "WORK_ORDER_RECEIVED"); rec == nil || rec.Status != "AWAITING_REVIEW" {
 		t.Fatalf("ask-first order: %+v", rec)
 	}
+}
+
+// Every message has a "Track repair" button. Each needs its own working link, and sending a later
+// message must not stop the links in earlier ones; revoking ends them all.
+func TestPGCustomerMessages_AllTrackingButtonsKeepWorking(t *testing.T) {
+	env, _ := setupPhaseCTestEnvWith(t, "none", "mock", media.CloudinaryConfig{}, func(rc *postgres.RuntimeConfig) {
+		rc.WhatsAppAutoSend = true
+	})
+	shop := newShop(t, env, "msglinks")
+	if code, raw := shop.do(http.MethodPut, "/api/v1/organization/message-settings", `{"settings":[{"event":"WORK_ORDER_RECEIVED","mode":"AUTO"},{"event":"QUOTATION_READY","mode":"AUTO"},{"event":"READY_FOR_COLLECTION","mode":"ASK"}]}`); code != http.StatusOK {
+		t.Fatalf("settings = %d (%s)", code, raw)
+	}
+	woID, _ := shop.workOrder(shop.customer("Alice Links", true))
+	if c, raw := shop.do(http.MethodPost, "/api/v1/work-orders/"+woID+"/inspections", `{"repair_feasible":true,"physical_condition":"ok","findings":"screen"}`); c != http.StatusCreated {
+		t.Fatalf("inspection = %d (%s)", c, raw)
+	}
+	c, raw := shop.do(http.MethodPost, "/api/v1/work-orders/"+woID+"/quotations", `{"service_charge_minor":15000,"parts_charge_minor":0,"currency_code":"AED","diagnosis":"Replace screen"}`)
+	if c != http.StatusCreated {
+		t.Fatalf("quotation = %d (%s)", c, raw)
+	}
+	var q struct {
+		ID string `json:"id"`
+	}
+	_ = json.Unmarshal(raw, &q)
+	if c, raw := shop.do(http.MethodPost, "/api/v1/quotations/"+q.ID+"/responses", `{"decision":"APPROVE","source":"MANUAL_STAFF"}`); c != http.StatusOK && c != http.StatusCreated {
+		t.Fatalf("approve = %d (%s)", c, raw)
+	}
+	for _, action := range []string{"START_SERVICE", "MARK_READY_FOR_COLLECTION"} {
+		if c, raw := shop.do(http.MethodPost, "/api/v1/work-orders/"+woID+"/transitions", fmt.Sprintf(`{"action":%q,"expected_version":%d}`, action, shop.version(woID))); c != http.StatusOK {
+			t.Fatalf("%s = %d (%s)", action, c, raw)
+		}
+	}
+	ready := byEvent(shop.messages("work_order_id="+woID), "READY_FOR_COLLECTION")
+	if ready == nil {
+		t.Fatal("no ready message")
+	}
+	if c, raw := shop.do(http.MethodPost, "/api/v1/organization/messages/"+ready.ID+"/send", `{"via":"automatic"}`); c != http.StatusOK {
+		t.Fatalf("send ready = %d (%s)", c, raw)
+	}
+
+	tokens := map[string]string{}
+	for _, m := range shop.messages("work_order_id=" + woID) {
+		var link string
+		_ = env.db.QueryRowContext(env.ctx, fmt.Sprintf(`SELECT COALESCE(payload_json->'params'->>'tracking_url','') FROM %s.notification_outbox WHERE id = $1`, schemaOf(t, env, shop.orgID)), m.ID).Scan(&link)
+		_, token, ok := strings.Cut(link, "/t/")
+		if !ok || token == "" {
+			t.Fatalf("%s has no tracking link: %q", m.Event, link)
+		}
+		tokens[m.Event] = token
+	}
+	if len(tokens) != 3 {
+		t.Fatalf("want 3 messages with links, got %d", len(tokens))
+	}
+	open := func(want int) {
+		t.Helper()
+		for event, token := range tokens {
+			if c, _ := env.doHTTP(http.MethodGet, "/api/v1/public/track/"+token, "", ""); c != want {
+				t.Fatalf("%s link = %d, want %d", event, c, want)
+			}
+		}
+	}
+	open(http.StatusOK)
+	if c, raw := shop.do(http.MethodDelete, "/api/v1/work-orders/"+woID+"/tracking-link", ""); c != http.StatusOK && c != http.StatusNoContent {
+		t.Fatalf("revoke = %d (%s)", c, raw)
+	}
+	open(http.StatusNotFound)
+}
+
+// A waiting message disappears from the list once the order has moved past it, so staff are never
+// offered "please approve" for a quotation that was already decided.
+func TestPGCustomerMessages_OutdatedWaitingMessagesAreHidden(t *testing.T) {
+	env, _ := setupPhaseCTestEnv(t, "none", "mock")
+	shop := newShop(t, env, "msgstale")
+	woID, _ := shop.workOrder(shop.customer("Sara Ali", true))
+	want := func(stage string, events ...string) {
+		t.Helper()
+		items := shop.messages("status=AWAITING_REVIEW")
+		if len(items) != len(events) {
+			t.Fatalf("%s: waiting = %+v, want %v", stage, items, events)
+		}
+		for _, e := range events {
+			if byEvent(items, e) == nil {
+				t.Fatalf("%s: %s is missing from %+v", stage, e, items)
+			}
+		}
+	}
+	want("new order", "WORK_ORDER_RECEIVED")
+	if c, raw := shop.do(http.MethodPost, "/api/v1/work-orders/"+woID+"/inspections", `{"repair_feasible":true,"physical_condition":"ok","findings":"screen"}`); c != http.StatusCreated {
+		t.Fatalf("inspection = %d (%s)", c, raw)
+	}
+	c, raw := shop.do(http.MethodPost, "/api/v1/work-orders/"+woID+"/quotations", `{"service_charge_minor":15000,"parts_charge_minor":0,"currency_code":"AED","diagnosis":"Replace screen"}`)
+	if c != http.StatusCreated {
+		t.Fatalf("quotation = %d (%s)", c, raw)
+	}
+	var q struct {
+		ID string `json:"id"`
+	}
+	_ = json.Unmarshal(raw, &q)
+	want("quotation sent", "WORK_ORDER_RECEIVED", "QUOTATION_READY")
+	if c, raw := shop.do(http.MethodPost, "/api/v1/quotations/"+q.ID+"/responses", `{"decision":"APPROVE","source":"MANUAL_STAFF"}`); c != http.StatusOK && c != http.StatusCreated {
+		t.Fatalf("approve = %d (%s)", c, raw)
+	}
+	want("quotation approved", "WORK_ORDER_RECEIVED")
+	for _, action := range []string{"START_SERVICE", "MARK_READY_FOR_COLLECTION"} {
+		if c, raw := shop.do(http.MethodPost, "/api/v1/work-orders/"+woID+"/transitions", fmt.Sprintf(`{"action":%q,"expected_version":%d}`, action, shop.version(woID))); c != http.StatusOK {
+			t.Fatalf("%s = %d (%s)", action, c, raw)
+		}
+	}
+	want("ready", "READY_FOR_COLLECTION")
 }

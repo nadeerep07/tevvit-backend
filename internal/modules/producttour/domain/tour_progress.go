@@ -111,6 +111,11 @@ func MergeProgress(existing *TourProgress, in UpsertInput) (TourProgress, error)
 		next.StartedAt = existing.StartedAt
 		next.CompletedAt = existing.CompletedAt
 		next.SkippedAt = existing.SkippedAt
+		// Replaying a finished tour, or a late step update, must not reopen it.
+		finished := existing.Status == StatusCompleted || existing.Status == StatusSkipped
+		if finished && (in.Status == StatusInProgress || in.Status == StatusNotStarted) {
+			next.Status = existing.Status
+		}
 	}
 
 	if next.StartedAt == nil && (in.Status == StatusInProgress || in.Status == StatusCompleted || in.Status == StatusSkipped) {

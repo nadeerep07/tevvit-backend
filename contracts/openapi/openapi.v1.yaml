@@ -30,6 +30,8 @@ tags:
     description: Tenant customer directory and communication consent
   - name: WorkOrders
     description: Work order intake, transitions, inspections, quotations, payments, handover, and attachments
+  - name: Reports
+    description: Shop owner reports (money collected and orders needing attention)
   - name: Platform
     description: Tevvit Super Admin control plane (separate platform_admin token scope)
   - name: Webhooks
@@ -1194,6 +1196,81 @@ paths:
         '409':
           $ref: '#/components/responses/Error'
 
+  /api/v1/organization/reports/sales:
+    get:
+      tags: [Reports]
+      operationId: getSalesReport
+      summary: Money collected in a period, by method and by day (dashboard:view_financial)
+      description: >-
+        Days are calendar days in the shop's timezone. Only payments in the shop's own currency are summed.
+        Without dates the period is the current month so far. The longest period is 366 days.
+      parameters:
+        - { name: from, in: query, schema: { type: string, format: date } }
+        - { name: to, in: query, description: Last day of the period (included), schema: { type: string, format: date } }
+        - { name: include, in: query, description: "payments adds the individual payments (at most 10,000)", schema: { type: string, enum: [payments] } }
+      responses:
+        '200':
+          description: Sales report
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SalesReport'
+        '400':
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+  /api/v1/organization/reports/needs-attention:
+    get:
+      tags: [Reports]
+      operationId: getNeedsAttention
+      summary: Late orders, unanswered quotations, uncollected items and unpaid balances (payments:read)
+      responses:
+        '200':
+          description: Orders needing attention, at most 50 per reason; counts are complete
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NeedsAttentionReport'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+  /api/v1/work-orders/{id}/promised-date:
+    put:
+      tags: [WorkOrders]
+      operationId: setWorkOrderPromisedDate
+      summary: Set or clear the day the item was promised to be ready, while the work is still open
+      parameters:
+        - $ref: '#/components/parameters/ResourceID'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [promised_on, expected_version]
+              properties:
+                promised_on: { type: string, format: date, nullable: true }
+                expected_version: { type: integer, minimum: 1 }
+      responses:
+        '200':
+          description: The updated work order
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WorkOrder'
+        '400':
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+        '409':
+          $ref: '#/components/responses/Error'
   /api/v1/work-orders/cancel-requests:
     get:
       tags: [WorkOrders]
@@ -3610,6 +3687,94 @@ components:
       type: string
       enum: [AUTO, MANUAL, DISABLED]
 
+    PaymentsTotal:
+      type: object
+      required: [amount, payments]
+      properties:
+        amount: { $ref: '#/components/schemas/Money' }
+        payments: { type: integer }
+
+    SalesReport:
+      type: object
+      required: [from, to, timezone, currency, total, by_method, by_day, today, this_week, this_month, outstanding, other_currency_payments, payments_truncated]
+      properties:
+        from: { type: string, format: date }
+        to: { type: string, format: date }
+        timezone: { type: string, example: Asia/Dubai }
+        currency: { type: string, example: AED }
+        total: { $ref: '#/components/schemas/PaymentsTotal' }
+        by_method:
+          type: array
+          items:
+            allOf:
+              - $ref: '#/components/schemas/PaymentsTotal'
+              - type: object
+                required: [method]
+                properties:
+                  method: { type: string }
+        by_day:
+          type: array
+          description: Every day of the period, including days without payments
+          items:
+            allOf:
+              - $ref: '#/components/schemas/PaymentsTotal'
+              - type: object
+                required: [date]
+                properties:
+                  date: { type: string, format: date }
+        today: { $ref: '#/components/schemas/PaymentsTotal' }
+        this_week: { $ref: '#/components/schemas/PaymentsTotal' }
+        this_month: { $ref: '#/components/schemas/PaymentsTotal' }
+        outstanding:
+          type: object
+          required: [amount, orders]
+          properties:
+            amount: { $ref: '#/components/schemas/Money' }
+            orders: { type: integer }
+        other_currency_payments: { type: integer, description: Payments left out because they are in another currency }
+        payments_truncated: { type: boolean }
+        payments:
+          type: array
+          items:
+            type: object
+            properties:
+              recorded_at: { type: string, format: date-time }
+              date: { type: string, format: date }
+              time: { type: string, example: '14:05' }
+              work_order_ref: { type: string }
+              customer_name: { type: string }
+              item_name: { type: string }
+              method: { type: string }
+              reference: { type: string }
+              amount: { $ref: '#/components/schemas/Money' }
+
+    NeedsAttentionReport:
+      type: object
+      required: [active_orders, counts, items]
+      properties:
+        active_orders: { type: integer }
+        counts:
+          type: object
+          additionalProperties: { type: integer }
+          description: Orders per reason (LATE, QUOTATION_WAITING, NOT_COLLECTED, UNPAID)
+        items:
+          type: array
+          items:
+            type: object
+            required: [work_order_id, reference_id, customer_name, item_name, status, reason, since, days, balance_due]
+            properties:
+              work_order_id: { type: string, format: uuid }
+              reference_id: { type: string }
+              customer_name: { type: string }
+              customer_phone: { type: string }
+              item_name: { type: string }
+              status: { $ref: '#/components/schemas/WorkOrderStatus' }
+              reason: { type: string, enum: [LATE, QUOTATION_WAITING, NOT_COLLECTED, UNPAID] }
+              promised_on: { type: string, format: date, nullable: true }
+              since: { type: string, format: date-time }
+              days: { type: integer, description: Days late or days waiting }
+              balance_due: { $ref: '#/components/schemas/Money' }
+
     CreateWorkOrderRequest:
       type: object
       required: [customer_id, category_id, item_name, reported_issue]
@@ -3627,6 +3792,7 @@ components:
           default: AUTO
         assigned_technician_id: { type: string, format: uuid, nullable: true }
         custom_fields: { type: object, additionalProperties: true }
+        promised_on: { type: string, format: date, description: Day the item is promised to be ready }
 
     WorkOrder:
       type: object
@@ -3647,6 +3813,7 @@ components:
         category_id: { type: string, format: uuid }
         item_name: { type: string }
         assigned_technician_id: { type: string, format: uuid, nullable: true }
+        promised_on: { type: string, format: date, nullable: true, description: Day the item was promised to be ready }
         created_at: { type: string, format: date-time }
         updated_at: { type: string, format: date-time }
 

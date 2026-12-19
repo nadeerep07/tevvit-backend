@@ -155,6 +155,17 @@ func NewService(
 // CreateOrRotateTrackingLink generates a new 256-bit opaque tracking token (revoking any previous active token),
 // persists only its SHA-256 hash, builds the manual WhatsApp click-to-chat URL, and logs MANUAL_PREPARED.
 func (s *Service) CreateOrRotateTrackingLink(ctx context.Context, organizationID, workOrderID, actorUserID string) (domain.TrackingLinkResult, error) {
+	return s.createTrackingLink(ctx, organizationID, workOrderID, actorUserID, true)
+}
+
+// AddTrackingLink creates a tracking link and keeps earlier ones working, so the buttons in
+// messages a customer already received do not stop working when the next message is sent.
+// Revoking or rotating the work order's link still ends all of them.
+func (s *Service) AddTrackingLink(ctx context.Context, organizationID, workOrderID, actorUserID string) (domain.TrackingLinkResult, error) {
+	return s.createTrackingLink(ctx, organizationID, workOrderID, actorUserID, false)
+}
+
+func (s *Service) createTrackingLink(ctx context.Context, organizationID, workOrderID, actorUserID string, revokeEarlier bool) (domain.TrackingLinkResult, error) {
 	orgID := strings.TrimSpace(organizationID)
 	woID := strings.TrimSpace(workOrderID)
 	if orgID == "" || woID == "" {
@@ -173,8 +184,10 @@ func (s *Service) CreateOrRotateTrackingLink(ctx context.Context, organizationID
 	}
 
 	now := s.now().UTC()
-	if err := s.repo.RevokeActiveForWorkOrder(ctx, orgID, woID, now); err != nil {
-		return domain.TrackingLinkResult{}, err
+	if revokeEarlier {
+		if err := s.repo.RevokeActiveForWorkOrder(ctx, orgID, woID, now); err != nil {
+			return domain.TrackingLinkResult{}, err
+		}
 	}
 
 	rawToken, err := generateOpaqueToken()

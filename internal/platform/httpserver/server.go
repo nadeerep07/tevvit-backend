@@ -30,6 +30,8 @@ import (
 	paytransport "github.com/tevvit/tevvit-backend/internal/modules/payments/transport"
 	producttourapp "github.com/tevvit/tevvit-backend/internal/modules/producttour/application"
 	producttourtransport "github.com/tevvit/tevvit-backend/internal/modules/producttour/transport"
+	reportsapp "github.com/tevvit/tevvit-backend/internal/modules/reports/application"
+	reportstransport "github.com/tevvit/tevvit-backend/internal/modules/reports/transport"
 	subapp "github.com/tevvit/tevvit-backend/internal/modules/subscriptions/application"
 	subdomain "github.com/tevvit/tevvit-backend/internal/modules/subscriptions/domain"
 	subtransport "github.com/tevvit/tevvit-backend/internal/modules/subscriptions/transport"
@@ -45,19 +47,21 @@ import (
 
 // Dependencies holds explicit constructor-injected collaborators for the HTTP router.
 type Dependencies struct {
-	Logger              *slog.Logger
-	Checker             health.ReadinessChecker
-	AuthService         *authapp.Service
-	TokenVerifier       authtransport.TokenVerifier
-	CookieSecure        bool
-	RefreshTTL          time.Duration
-	ProductTourRepo     producttourapp.Repository
-	OrgService          *orgapp.Service
-	SubService          *subapp.Service
-	BillingService      *billingapp.Service
-	CustomerService     *custapp.Service
-	WorkOrderService    *woapp.Service
-	PaymentService      *payapp.Service
+	Logger           *slog.Logger
+	Checker          health.ReadinessChecker
+	AuthService      *authapp.Service
+	TokenVerifier    authtransport.TokenVerifier
+	CookieSecure     bool
+	RefreshTTL       time.Duration
+	ProductTourRepo  producttourapp.Repository
+	OrgService       *orgapp.Service
+	SubService       *subapp.Service
+	BillingService   *billingapp.Service
+	CustomerService  *custapp.Service
+	WorkOrderService *woapp.Service
+	PaymentService   *payapp.Service
+	// ReportsService serves the owner's sales and needs-attention reports; nil answers 503.
+	ReportsService      *reportsapp.Service
 	TrackingService     *trackapp.Service
 	NotificationService *notifapp.Service
 	MediaStorage        media.MediaStorage
@@ -281,6 +285,8 @@ func NewRouterWithDeps(deps Dependencies) http.Handler {
 	requireQuotationsCreate := authtransport.RequirePermission(authdomain.PermQuotationsCreate)
 	requireQuotationsManualDecision := authtransport.RequirePermission(authdomain.PermQuotationsRecordManualDecision)
 	requirePaymentsRecord := authtransport.RequirePermission(authdomain.PermPaymentsRecord)
+	requirePaymentsRead := authtransport.RequirePermission(authdomain.PermPaymentsRead)
+	requireFinancialView := authtransport.RequirePermission(authdomain.PermDashboardViewFinancial)
 	requireHandoversConfirm := authtransport.RequirePermission(authdomain.PermHandoversConfirm)
 	requirePlatformOrgManage := authtransport.RequirePermission(authdomain.PermPlatformOrganizationsManage)
 	requirePlatformSubManage := authtransport.RequirePermission(authdomain.PermPlatformSubscriptionsManage)
@@ -345,6 +351,9 @@ func NewRouterWithDeps(deps Dependencies) http.Handler {
 	mux.Handle("POST /api/v1/organization/notifications/{id}/retry", authenticate(requireCSRF(requireShopActive(http.HandlerFunc(notifHandler.RetryNotification)))))
 
 	// Authenticated Shop Service Categories endpoints
+	reportsHandler := reportstransport.Handler{Service: deps.ReportsService}
+	mux.Handle("GET /api/v1/organization/reports/sales", authenticate(requireShopActive(requireFinancialView(http.HandlerFunc(reportsHandler.Sales)))))
+	mux.Handle("GET /api/v1/organization/reports/needs-attention", authenticate(requireShopActive(requirePaymentsRead(http.HandlerFunc(reportsHandler.NeedsAttention)))))
 	mux.Handle("GET /api/v1/organization/service-categories", authenticate(requireShopActive(requireWorkOrdersRead(http.HandlerFunc(woHandler.ListServiceCategories)))))
 	mux.Handle("POST /api/v1/organization/service-categories", authenticate(requireCSRF(requireShopActive(requireCategoriesManage(http.HandlerFunc(woHandler.CreateServiceCategory))))))
 	mux.Handle("PATCH /api/v1/organization/service-categories/{id}", authenticate(requireCSRF(requireShopActive(requireCategoriesManage(http.HandlerFunc(woHandler.UpdateServiceCategory))))))
@@ -363,6 +372,7 @@ func NewRouterWithDeps(deps Dependencies) http.Handler {
 	mux.Handle("GET /api/v1/work-orders/{id}/cancel-request", authenticate(requireShopActive(requireWorkOrdersRead(http.HandlerFunc(woHandler.GetCancelRequest)))))
 	mux.Handle("POST /api/v1/work-orders/{id}/cancel-request/resolve", authenticate(requireCSRF(requireShopActive(requireWorkOrdersRead(http.HandlerFunc(woHandler.ResolveCancelRequest))))))
 	mux.Handle("POST /api/v1/work-orders/{id}/transitions", authenticate(requireCSRF(requireShopActive(requireWorkOrdersRead(http.HandlerFunc(woHandler.TransitionWorkOrder))))))
+	mux.Handle("PUT /api/v1/work-orders/{id}/promised-date", authenticate(requireCSRF(requireShopActive(requireWorkOrdersRead(http.HandlerFunc(woHandler.SetPromisedDate))))))
 	mux.Handle("POST /api/v1/work-orders/{id}/inspections", authenticate(requireCSRF(requireShopActive(requireWorkOrdersInspect(http.HandlerFunc(woHandler.CreateInspection))))))
 	mux.Handle("POST /api/v1/work-orders/{id}/quotations", authenticate(requireCSRF(requireShopActive(requireQuotationsCreate(http.HandlerFunc(woHandler.CreateQuotation))))))
 	mux.Handle("POST /api/v1/quotations/{id}/responses", authenticate(requireCSRF(requireShopActive(requireQuotationsManualDecision(http.HandlerFunc(woHandler.RecordQuotationResponse))))))
@@ -487,7 +497,7 @@ func withCORS(allowedOrigins []string, next http.Handler) http.Handler {
 				h.Set("Access-Control-Allow-Origin", origin)
 				h.Set("Access-Control-Allow-Credentials", "true")
 				h.Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
-				h.Set("Access-Control-Allow-Headers", "Authorization, Content-Type, X-CSRF-Token, Idempotency-Key, X-Request-ID, If-Match, X-Organization-Id, X-Tevvit-App")
+				h.Set("Access-Control-Allow-Headers", "Authorization, Content-Type, X-CSRF-Token, Idempotency-Key, X-Request-ID, If-Match, X-Organization-Id, X-Tevvit-App, X-Tevvit-User-Activity")
 				h.Set("Access-Control-Expose-Headers", "X-Request-ID")
 
 				if r.Method == http.MethodOptions {

@@ -75,6 +75,16 @@ SELECT n.id::text, n.event_type, COALESCE(n.work_order_id::text, ''), COALESCE(w
 FROM notification_outbox n
 LEFT JOIN work_orders w ON w.id = n.work_order_id`
 
+// waitingMessageIsCurrent leaves out waiting messages that the order has moved past, such as
+// "please approve" after the customer has approved. The rows stay stored and unsent.
+const waitingMessageIsCurrent = `(n.status <> 'AWAITING_REVIEW' OR w.id IS NULL OR CASE n.event_type
+    WHEN 'WORK_ORDER_RECEIVED' THEN w.status IN ('RECEIVED', 'UNDER_INSPECTION', 'AWAITING_CUSTOMER_APPROVAL', 'APPROVED_WAITING_FOR_SERVICE', 'SERVICE_IN_PROGRESS')
+    WHEN 'QUOTATION_READY' THEN w.status = 'AWAITING_CUSTOMER_APPROVAL' AND NOT EXISTS (
+        SELECT 1 FROM quotations q
+        WHERE q.id::text = n.payload_json->'params'->>'quotation_id' AND q.status <> 'SENT')
+    WHEN 'READY_FOR_COLLECTION' THEN w.status = 'READY_FOR_COLLECTION'
+    ELSE TRUE END)`
+
 func scanCustomerMessage(row tenant.Row) (notifapp.CustomerMessage, error) {
 	var (
 		m         notifapp.CustomerMessage
@@ -138,7 +148,7 @@ RETURNING id::text`,
 
 func (r *MessageRepo) ListCustomerMessages(ctx context.Context, organizationID string, f notifapp.MessageFilter) ([]notifapp.CustomerMessage, error) {
 	out := []notifapp.CustomerMessage{}
-	where := []string{"n.message_text IS NOT NULL"}
+	where := []string{"n.message_text IS NOT NULL", waitingMessageIsCurrent}
 	args := []any{}
 	if v := strings.TrimSpace(f.WorkOrderID); v != "" {
 		if !uuidRegex.MatchString(v) {

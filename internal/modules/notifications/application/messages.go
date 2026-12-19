@@ -412,7 +412,7 @@ func (s *Service) NotifyWorkOrderEvent(ctx context.Context, organizationID strin
 		// Sent automatically: the customer receives the shop's approved wording.
 		if auto, ok := s.automaticText(ev.Event, params, setting.Style); ok {
 			params["template_style"] = setting.Style
-			params["tracking_url"] = extractLink(text)
+			params["tracking_url"] = s.templateTrackingURL(ctx, organizationID, ev.WorkOrderID, ev.ActorUserID, text)
 			text = auto
 		}
 	}
@@ -445,10 +445,20 @@ func (s *Service) automaticText(event string, params map[string]string, style st
 	})
 }
 
-// extractLink returns the first http(s) link in text.
-func extractLink(text string) string {
+// templateTrackingURL returns the tracking link for the template's link button. Every approved
+// wording has that button, but only some texts contain the link, so one is created when missing.
+func (s *Service) templateTrackingURL(ctx context.Context, orgID, workOrderID, actorUserID, text string) string {
+	if link := extractTrackingLink(text); link != "" {
+		return link
+	}
+	return extractTrackingLink(s.fillTrackingLink(ctx, orgID, workOrderID, actorUserID, TrackingLinkPlaceholder))
+}
+
+// extractTrackingLink returns the first tracking link in text, ignoring other links (such as a
+// map link in the shop's own sentence).
+func extractTrackingLink(text string) string {
 	for _, f := range strings.Fields(text) {
-		if strings.HasPrefix(f, "https://") || strings.HasPrefix(f, "http://") {
+		if (strings.HasPrefix(f, "https://") || strings.HasPrefix(f, "http://")) && strings.Contains(f, "/t/") {
 			return strings.TrimRight(f, ".,;)")
 		}
 	}
@@ -614,7 +624,7 @@ func (s *Service) SendCustomerMessage(ctx context.Context, organizationID, messa
 		if auto, ok := s.automaticText(m.Event, m.Params, style); ok {
 			// The approved wording is what goes out; staff edits only apply when sending from the phone.
 			params["template_style"] = style
-			params["tracking_url"] = extractLink(text)
+			params["tracking_url"] = s.templateTrackingURL(ctx, organizationID, m.WorkOrderID, actorUserID, text)
 			text = auto
 		}
 	}

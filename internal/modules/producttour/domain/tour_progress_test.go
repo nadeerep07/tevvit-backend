@@ -79,3 +79,21 @@ func TestMergeProgress_ValidationErrors(t *testing.T) {
 		t.Errorf("expected ErrInvalidStatus, got %v", err)
 	}
 }
+
+func TestMergeProgress_FinishedTourIsNeverReopened(t *testing.T) {
+	for _, finished := range []Status{StatusCompleted, StatusSkipped} {
+		in := UpsertInput{UserID: "u1", AppID: "shop_web", TourID: "shop.introduction", TourVersion: 1, Status: finished}
+		done, err := MergeProgress(nil, in)
+		if err != nil {
+			t.Fatal(err)
+		}
+		in.Status = StatusInProgress
+		replayed, err := MergeProgress(&done, in)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if replayed.Status != finished {
+			t.Errorf("replaying a %s tour reopened it as %s", finished, replayed.Status)
+		}
+	}
+}

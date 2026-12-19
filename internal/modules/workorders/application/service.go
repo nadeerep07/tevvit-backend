@@ -80,6 +80,7 @@ type CreateWorkOrderInput struct {
 	WhatsAppMode         domain.WhatsAppMode
 	AssignedTechnicianID string
 	CustomFields         map[string]any
+	PromisedOn           string
 	ActorUserID          string
 	ActorName            string
 	IdempotencyKey       string
@@ -421,8 +422,13 @@ func (s *Service) CreateWorkOrder(ctx context.Context, organizationID string, in
 		waMode = domain.WhatsAppModeAuto
 	}
 
-	refCfg := s.resolveReferenceConfig(ctx, orgID)
 	now := s.now().UTC()
+	promisedOn, err := domain.NormalizePromisedDate(in.PromisedOn, now)
+	if err != nil {
+		return domain.WorkOrder{}, err
+	}
+
+	refCfg := s.resolveReferenceConfig(ctx, orgID)
 	refID, err := s.allocateReferenceID(ctx, orgID, refCfg.Format, now)
 	if err != nil {
 		return domain.WorkOrder{}, err
@@ -457,6 +463,7 @@ func (s *Service) CreateWorkOrder(ctx context.Context, organizationID string, in
 		AgreedAmountMinor:    0,
 		PaidAmountMinor:      0,
 		CurrencyCode:         refCfg.CurrencyCode,
+		PromisedOn:           promisedOn,
 		Version:              1,
 		CreatedBy:            strings.TrimSpace(in.ActorUserID),
 		CreatedAt:            now,

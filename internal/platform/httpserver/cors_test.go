@@ -36,7 +36,7 @@ func TestCORS_AllowedOriginPreflightAndRequest(t *testing.T) {
 	if got := rec.Header().Get("Access-Control-Expose-Headers"); got != "X-Request-ID" {
 		t.Fatalf("Access-Control-Expose-Headers = %q, want X-Request-ID", got)
 	}
-	for _, hdr := range []string{"Authorization", "Content-Type", "X-CSRF-Token", "Idempotency-Key", "X-Request-ID", "If-Match", "X-Organization-Id"} {
+	for _, hdr := range []string{"Authorization", "Content-Type", "X-CSRF-Token", "Idempotency-Key", "X-Request-ID", "If-Match", "X-Organization-Id", "X-Tevvit-App", "X-Tevvit-User-Activity"} {
 		if !strings.Contains(rec.Header().Get("Access-Control-Allow-Headers"), hdr) {
 			t.Errorf("Access-Control-Allow-Headers missing %q: %q", hdr, rec.Header().Get("Access-Control-Allow-Headers"))
 		}

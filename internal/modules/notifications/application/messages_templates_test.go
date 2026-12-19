@@ -113,3 +113,42 @@ func TestMessages_AutomaticNeedsWhatsAppBusiness(t *testing.T) {
 		t.Fatalf("automatic without connection: %v", err)
 	}
 }
+
+// Every approved wording has a tracking button, so every event must carry a tracking link, both
+// when sent automatically and when staff tap Send. The result must be a template Meta can accept.
+func TestMessages_EveryTemplateCarriesATrackingLink(t *testing.T) {
+	ctx := context.Background()
+	const note = "Find us: https://maps.example.com/shop"
+	for _, mode := range []MessageMode{ModeAuto, ModeAsk} {
+		for _, event := range []string{EventWorkOrderReceived, EventQuotationReady, EventReadyForCollection, EventDelivered} {
+			for _, style := range []string{StyleEnglish, StyleEnglishShort, StyleArabic} {
+				svc, store := newTemplateMessenger(t)
+				svc.msgDeps.TrackingLink = func(context.Context, string, string, string) (string, error) {
+					return "https://web.tevvit.com/t/tokABCDEFGH123456", nil
+				}
+				if _, err := svc.SaveMessageSettings(ctx, testOrg, []MessageSetting{{Event: event, Mode: mode, Style: style, ExtraNote: note}}, "u1"); err != nil {
+					t.Fatal(err)
+				}
+				in := received("c-yes")
+				in.Event = event
+				if event == EventQuotationReady {
+					in.QuotationID, in.QuotationVersion, in.QuoteTotalMinor, in.Currency = "q-1", 1, 30000, "AED"
+				}
+				svc.NotifyWorkOrderEvent(ctx, testOrg, in)
+				msgs, _ := store.ListCustomerMessages(ctx, testOrg, MessageFilter{})
+				if len(msgs) != 1 {
+					t.Fatalf("%s/%s/%s: %d messages", mode, event, style, len(msgs))
+				}
+				if mode == ModeAsk {
+					if _, err := svc.SendCustomerMessage(ctx, testOrg, msgs[0].ID, "", ViaAutomatic, "u1"); err != nil {
+						t.Fatal(err)
+					}
+				}
+				m, _ := store.GetCustomerMessage(ctx, testOrg, msgs[0].ID)
+				if got := whatsapp.TrackingTokenFrom(m.Params["tracking_url"]); !strings.HasPrefix(got, "tok") {
+					t.Fatalf("%s/%s/%s: tracking_url %q", mode, event, style, m.Params["tracking_url"])
+				}
+			}
+		}
+	}
+}

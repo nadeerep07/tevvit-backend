@@ -189,11 +189,13 @@ type WorkOrder struct {
 	AgreedAmountMinor    int64
 	PaidAmountMinor      int64
 	CurrencyCode         string
-	Version              int
-	CreatedBy            string
-	CreatedAt            time.Time
-	UpdatedAt            time.Time
-	History              []TransitionRecord
+	// PromisedOn is the day (YYYY-MM-DD, shop timezone) the item was promised to be ready; empty when none.
+	PromisedOn string
+	Version    int
+	CreatedBy  string
+	CreatedAt  time.Time
+	UpdatedAt  time.Time
+	History    []TransitionRecord
 }
 
 // BalanceDueMinor returns the non-negative remaining balance in minor units.
