@@ -90,16 +90,18 @@ const (
 
 // CustomerMessage is one message to a customer, waiting for review or already handled.
 type CustomerMessage struct {
-	ID            string     `json:"id"`
-	Event         string     `json:"event"`
-	WorkOrderID   string     `json:"work_order_id"`
-	WorkOrderRef  string     `json:"work_order_ref"`
-	CustomerName  string     `json:"customer_name"`
-	RecipientE164 string     `json:"recipient_e164"`
-	Text          string     `json:"text"`
-	Status        string     `json:"status"`
-	CreatedAt     time.Time  `json:"created_at"`
-	ReviewedAt    *time.Time `json:"reviewed_at,omitempty"`
+	ID            string `json:"id"`
+	Event         string `json:"event"`
+	WorkOrderID   string `json:"work_order_id"`
+	WorkOrderRef  string `json:"work_order_ref"`
+	CustomerName  string `json:"customer_name"`
+	RecipientE164 string `json:"recipient_e164"`
+	Text          string `json:"text"`
+	Status        string `json:"status"`
+	// DeliveryStatus is what WhatsApp reported after sending: SENT, DELIVERED or READ.
+	DeliveryStatus string     `json:"delivery_status,omitempty"`
+	CreatedAt      time.Time  `json:"created_at"`
+	ReviewedAt     *time.Time `json:"reviewed_at,omitempty"`
 	// AutomaticText is what the customer receives if the message is sent automatically
 	// (the shop's approved wording); empty when automatic sending is not available.
 	AutomaticText string `json:"automatic_text,omitempty"`

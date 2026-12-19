@@ -3447,6 +3447,7 @@ components:
         recipient_e164: { type: string }
         text: { type: string, description: "May contain {tracking_link} until prepared or sent." }
         status: { type: string }
+        delivery_status: { type: string, enum: [SENT, DELIVERED, READ, FAILED], description: "Reported by WhatsApp after sending. Missing until the first report." }
         created_at: { type: string, format: date-time }
         reviewed_at: { type: string, format: date-time }
         automatic_text:

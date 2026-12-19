@@ -71,7 +71,7 @@ SET mode = EXCLUDED.mode, extra_note = EXCLUDED.extra_note, template_style = EXC
 const customerMessageColumns = `
 SELECT n.id::text, n.event_type, COALESCE(n.work_order_id::text, ''), COALESCE(w.reference_id, n.payload_json->'params'->>'work_order_ref', ''),
        COALESCE(n.customer_name, ''), n.recipient_e164, COALESCE(n.message_text, n.payload_json->'params'->>'message_summary', ''),
-       n.status, n.created_at, n.reviewed_at, COALESCE(n.payload_json->'params', '{}'::jsonb)
+       n.status, COALESCE(n.delivery_status, ''), n.created_at, n.reviewed_at, COALESCE(n.payload_json->'params', '{}'::jsonb)
 FROM notification_outbox n
 LEFT JOIN work_orders w ON w.id = n.work_order_id`
 
@@ -92,7 +92,7 @@ func scanCustomerMessage(row tenant.Row) (notifapp.CustomerMessage, error) {
 		rawParams []byte
 	)
 	if err := row.Scan(&m.ID, &m.Event, &m.WorkOrderID, &m.WorkOrderRef, &m.CustomerName, &m.RecipientE164,
-		&m.Text, &m.Status, &m.CreatedAt, &reviewed, &rawParams); err != nil {
+		&m.Text, &m.Status, &m.DeliveryStatus, &m.CreatedAt, &reviewed, &rawParams); err != nil {
 		return m, err
 	}
 	m.Params = map[string]string{}

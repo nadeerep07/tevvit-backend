@@ -322,6 +322,7 @@ func (w *Worker) processJob(ctx context.Context, job OutboxJob, summary *Process
 	}
 
 	req := buildNotificationRequest(job)
+	started := w.cfg.Now()
 	res, err := w.dispatcher.Dispatch(ctx, req)
 	if err != nil {
 		w.handleDispatchFailure(ctx, job, err, summary)
@@ -350,6 +351,14 @@ func (w *Worker) processJob(ctx context.Context, job OutboxJob, summary *Process
 		return
 	}
 	summary.Succeeded++
+	// Shows whether a slow message waited here or at the provider.
+	w.cfg.Logger.Info("notification accepted by provider",
+		"job_id", job.ID,
+		"event_type", job.EventType,
+		"attempt", job.AttemptCount,
+		"waited_ms", started.Sub(job.NextAttemptAt).Milliseconds(),
+		"request_ms", w.cfg.Now().Sub(started).Milliseconds(),
+	)
 }
 
 func (w *Worker) handleDispatchFailure(ctx context.Context, job OutboxJob, dispatchErr error, summary *ProcessSummary) {

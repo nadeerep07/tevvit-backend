@@ -223,6 +223,16 @@ func TestPGCustomerMessages_AskFirstFlow(t *testing.T) {
 	if code, _ := shop.do(http.MethodPost, "/api/v1/organization/messages/"+rec.ID+"/send", ``); code != http.StatusConflict {
 		t.Fatalf("second send = %d, want 409", code)
 	}
+	// What WhatsApp reports about delivery reaches the staff's list.
+	if _, raw := shop.do(http.MethodGet, "/api/v1/organization/messages?work_order_id="+woID, ""); strings.Contains(string(raw), "delivery_status") {
+		t.Fatalf("delivery shown before WhatsApp reported it: %s", raw)
+	}
+	if _, err := env.db.ExecContext(env.ctx, fmt.Sprintf(`UPDATE %s.notification_outbox SET delivery_status = 'DELIVERED' WHERE id = $1`, schemaOf(t, env, shop.orgID)), rec.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, raw := shop.do(http.MethodGet, "/api/v1/organization/messages?work_order_id="+woID, ""); !strings.Contains(string(raw), `"delivery_status":"DELIVERED"`) {
+		t.Fatalf("delivery missing: %s", raw)
+	}
 	if code, raw := shop.do(http.MethodPost, "/api/v1/organization/messages/"+quote.ID+"/skip", ``); code != http.StatusOK || !strings.Contains(string(raw), `"status":"SKIPPED"`) {
 		t.Fatalf("skip = %d (%s)", code, raw)
 	}
