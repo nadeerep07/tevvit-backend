@@ -356,6 +356,90 @@ paths:
         '403':
           $ref: '#/components/responses/Error'
 
+  /api/v1/organization/push:
+    get:
+      tags: [Organizations]
+      operationId: getPushConfig
+      summary: The server key browsers need for staff phone alerts; empty when alerts are not set up
+      responses:
+        '200':
+          description: Web push settings
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [public_key]
+                properties:
+                  public_key: { type: string }
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+  /api/v1/organization/push-subscriptions:
+    post:
+      tags: [Organizations]
+      operationId: savePushSubscription
+      summary: Turn on staff alerts for this browser or home screen app
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [endpoint, keys]
+              properties:
+                endpoint: { type: string, format: uri }
+                keys:
+                  type: object
+                  required: [p256dh, auth]
+                  properties:
+                    p256dh: { type: string }
+                    auth: { type: string }
+                test: { type: boolean, description: Also send a first alert to this device }
+      responses:
+        '200':
+          description: Alerts are on
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  enabled: { type: boolean }
+        '400':
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '503':
+          $ref: '#/components/responses/Error'
+  /api/v1/organization/push-subscriptions/remove:
+    post:
+      tags: [Organizations]
+      operationId: removePushSubscription
+      summary: Turn off staff alerts for one of the user's devices, or all of them
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                endpoint: { type: string }
+                all_devices: { type: boolean }
+      responses:
+        '200':
+          description: Alerts are off
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  enabled: { type: boolean }
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
   /api/v1/organization/notifications/dismiss-failed:
     post:
       tags: [Organizations]
@@ -1330,6 +1414,50 @@ paths:
                   items:
                     type: array
                     items: { $ref: '#/components/schemas/CancelRequest' }
+  /api/v1/work-orders/late-answers:
+    get:
+      tags: [WorkOrders]
+      operationId: listLateAnswers
+      summary: Customers who tapped the other answer after already answering a price; the first answer stands
+      responses:
+        '200':
+          description: Open alerts that still matter, newest first
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items: { $ref: '#/components/schemas/LateAnswer' }
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+  /api/v1/work-orders/{id}/late-answer/resolve:
+    post:
+      tags: [WorkOrders]
+      operationId: resolveLateAnswer
+      summary: Close the alert after talking to the customer
+      parameters:
+        - $ref: '#/components/parameters/ResourceID'
+      responses:
+        '200':
+          description: The alert is closed
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [resolved]
+                properties:
+                  resolved: { type: boolean }
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
   /api/v1/work-orders/{id}/cancel-request:
     get:
       tags: [WorkOrders]
@@ -3929,6 +4057,19 @@ components:
               type: array
               items:
                 $ref: '#/components/schemas/WorkOrderStatusHistoryEntry'
+
+    LateAnswer:
+      type: object
+      required: [work_order_id, reference_id, answer, amount, answered_at]
+      properties:
+        work_order_id: { type: string, format: uuid }
+        reference_id: { type: string }
+        item_name: { type: string }
+        customer_name: { type: string }
+        customer_phone: { type: string }
+        answer: { type: string, enum: [APPROVED, REJECTED], description: What the customer tapped last }
+        amount: { $ref: '#/components/schemas/Money' }
+        answered_at: { type: string, format: date-time }
 
     WorkOrderTransitionRequest:
       type: object

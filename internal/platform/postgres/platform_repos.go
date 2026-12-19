@@ -1118,9 +1118,10 @@ WHERE token_family_id = $2`,
 	return nil
 }
 
-// RevokeAllByUser revokes all active sessions for a user.
+// RevokeAllByUser revokes all active sessions for a user and stops phone alerts on their devices.
 func (r *SessionRepo) RevokeAllByUser(ctx context.Context, userID string, revokedAt time.Time) error {
 	_, err := r.db.ExecContext(ctx, `
+WITH alerts_off AS (DELETE FROM platform.push_subscriptions WHERE user_id = $2)
 UPDATE platform.sessions
 SET revoked_at = COALESCE(revoked_at, $1)
 WHERE user_id = $2 AND revoked_at IS NULL`,
@@ -1133,9 +1134,11 @@ WHERE user_id = $2 AND revoked_at IS NULL`,
 	return nil
 }
 
-// RevokeOtherByUser revokes all active sessions for a user except keepSessionID.
+// RevokeOtherByUser revokes all active sessions for a user except keepSessionID. Phone alerts stop on
+// every device, because a device is not tied to a session; the web app turns its own back on.
 func (r *SessionRepo) RevokeOtherByUser(ctx context.Context, userID, keepSessionID string, revokedAt time.Time) error {
 	_, err := r.db.ExecContext(ctx, `
+WITH alerts_off AS (DELETE FROM platform.push_subscriptions WHERE user_id = $2)
 UPDATE platform.sessions
 SET revoked_at = COALESCE(revoked_at, $1)
 WHERE user_id = $2 AND id <> $3 AND revoked_at IS NULL`,

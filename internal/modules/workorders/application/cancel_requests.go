@@ -45,7 +45,8 @@ type CancelRequest struct {
 // CancelRequestStore persists cancel requests in the shop's tenant schema.
 type CancelRequestStore interface {
 	// RecordCancelRequest opens a request; a repeat tap while one is open changes nothing.
-	RecordCancelRequest(ctx context.Context, organizationID, workOrderID, providerMessageID string, at time.Time) error
+	// It reports whether the request is new.
+	RecordCancelRequest(ctx context.Context, organizationID, workOrderID, providerMessageID string, at time.Time) (bool, error)
 	// ListOpenCancelRequests returns unresolved requests, newest first, with order details.
 	ListOpenCancelRequests(ctx context.Context, organizationID string) ([]CancelRequest, error)
 	// GetOpenCancelRequest returns the open request for an order, or nil.
@@ -85,7 +86,14 @@ func (s *Service) RequestCancellationFromCustomer(ctx context.Context, organizat
 	if !cancellable(detail.WorkOrder.Status) {
 		return ErrCancelNotPossible
 	}
-	return s.cancelReqs.RecordCancelRequest(ctx, organizationID, workOrderID, providerMessageID, s.now().UTC())
+	created, err := s.cancelReqs.RecordCancelRequest(ctx, organizationID, workOrderID, providerMessageID, s.now().UTC())
+	if err != nil {
+		return err
+	}
+	if created {
+		s.alertStaff(ctx, organizationID, StaffAlertCancelRequested, detail.WorkOrder, 0, "")
+	}
+	return nil
 }
 
 // ListCancelRequests returns open requests for orders that can still be cancelled.

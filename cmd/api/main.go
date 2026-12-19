@@ -314,6 +314,7 @@ func main() {
 			TrackingBaseURL:       strings.TrimSpace(os.Getenv("TRACKING_BASE_URL")),
 			ApprovalNonceSecret:   strings.TrimSpace(os.Getenv("APPROVAL_NONCE_SECRET")),
 			WhatsAppConfig:        waCfg,
+			WebPushPrivateKey:     strings.TrimSpace(os.Getenv("WEB_PUSH_PRIVATE_KEY")),
 			MFAEncryptionKey:      cfg.MFAEncryptionKey,
 			RequirePlatformMFA:    cfg.RequirePlatformMFA(),
 			WhatsAppAutoSend: cfg.WhatsAppProvider == "meta" && strings.TrimSpace(waCfg.AccessToken) != "" &&

@@ -562,6 +562,11 @@ func (s *Service) RecordQuotationResponse(ctx context.Context, organizationID, q
 			q.Status = domain.QuotationStatusExpired
 			_ = s.quotations.Update(ctx, orgID, *q)
 		}
+		if fromCustomer(in.ActorType) {
+			if err := s.lateAnswer(ctx, orgID, *q, decision, idemKey); err != nil {
+				return domain.QuotationResponseRecord{}, err
+			}
+		}
 		return domain.QuotationResponseRecord{}, fmt.Errorf("%w: quotation status is %q", domain.ErrQuotationNotDecidable, q.Status)
 	}
 
@@ -663,6 +668,13 @@ func (s *Service) RecordQuotationResponse(ctx context.Context, organizationID, q
 	}
 	if idemKey != "" {
 		_ = s.quotations.SaveResponseIdempotency(ctx, orgID, qID, idemKey, rec)
+	}
+	if fromCustomer(actorType) {
+		kind := StaffAlertPriceApproved
+		if decision == domain.QuotationDecisionRejected {
+			kind = StaffAlertPriceDeclined
+		}
+		s.alertStaff(ctx, orgID, kind, updatedWO, q.TotalMinor, q.CurrencyCode)
 	}
 	return rec, nil
 }

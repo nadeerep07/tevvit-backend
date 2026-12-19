@@ -168,6 +168,12 @@ func (a rtWhatsAppReplyAdapter) HandleQuotationReply(ctx context.Context, reply 
 		ActorType:       wodomain.ActorTypeCustomerWhatsApp,
 		IdempotencyKey:  "whatsapp:" + reply.MessageID,
 	})
+	var earlier *woapp.AlreadyAnsweredError
+	if errors.As(err, &earlier) {
+		return &whatsapp.AlreadyAnsweredError{
+			Approved: earlier.Earlier == wodomain.QuotationDecisionApproved, StaffTold: earlier.StaffTold,
+		}
+	}
 	return classifyReplyError(err)
 }
 

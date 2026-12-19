@@ -55,6 +55,7 @@ backend = {
     "WHATSAPP_PHONE_NUMBER_ID": opt("WHATSAPP_PHONE_NUMBER_ID"),
     "WHATSAPP_APP_SECRET": opt("WHATSAPP_APP_SECRET"),
     "WHATSAPP_WEBHOOK_VERIFY_TOKEN": need("WHATSAPP_WEBHOOK_VERIFY_TOKEN"),
+    "WEB_PUSH_PRIVATE_KEY": opt("WEB_PUSH_PRIVATE_KEY"),
 }
 if opt("SMTP_HOST"):
     backend.update({
@@ -79,5 +80,6 @@ write("backend.env", backend)
 write("postgres.env", {"POSTGRES_USER": "postgres", "POSTGRES_PASSWORD": pg, "POSTGRES_DB": "postgres"})
 write("web.env", {"NODE_ENV": "production", "HOSTNAME": "0.0.0.0", "NEXT_TELEMETRY_DISABLED": "1"})
 print("wrote backend.env, postgres.env, web.env (values not shown); email:", backend["EMAIL_PROVIDER"],
-      "whatsapp outbound:", "configured" if backend["WHATSAPP_ACCESS_TOKEN"] else "not configured")
+      "whatsapp outbound:", "configured" if backend["WHATSAPP_ACCESS_TOKEN"] else "not configured",
+      "phone alerts:", "configured" if backend["WEB_PUSH_PRIVATE_KEY"] else "not configured")
 PY

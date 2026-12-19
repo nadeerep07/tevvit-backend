@@ -664,6 +664,35 @@ func mapMediaErr(err error) error {
 	return fmt.Errorf("%w: %v", wodomain.ErrInvalidMediaAsset, err)
 }
 
+// StaffAlertNotifier words work order alerts for staff phones.
+type StaffAlertNotifier struct {
+	Push *notifapp.StaffPush
+}
+
+// NotifyStaff implements woapp.StaffNotifier.
+func (n StaffAlertNotifier) NotifyStaff(ctx context.Context, organizationID string, a woapp.StaffAlert) {
+	what := strings.TrimSpace(a.ReferenceID + " " + a.ItemName)
+	price := notifapp.FormatMinorAmount(a.AmountMinor, a.Currency)
+	var title, body string
+	switch a.Kind {
+	case woapp.StaffAlertPriceApproved:
+		title, body = "Price approved", what+": the customer approved "+price+"."
+	case woapp.StaffAlertPriceDeclined:
+		title, body = "Price declined", what+": the customer declined "+price+"."
+	case woapp.StaffAlertWantsToDecline:
+		title, body = "Please call the customer", what+": they approved "+price+" but now tapped Decline."
+	case woapp.StaffAlertWantsToApprove:
+		title, body = "Please call the customer", what+": they declined "+price+" but now tapped Approve."
+	case woapp.StaffAlertCancelRequested:
+		title, body = "Customer wants to cancel", what+": confirm or keep the order."
+	default:
+		return
+	}
+	n.Push.NotifyShop(ctx, organizationID, notifapp.PushMessage{
+		Title: title, Body: body, Tag: "order-" + a.WorkOrderID, OrderID: a.WorkOrderID,
+	})
+}
+
 // WorkOrderMessageNotifier turns work order milestones into customer messages.
 type WorkOrderMessageNotifier struct {
 	Messages *notifapp.Service

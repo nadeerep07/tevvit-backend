@@ -58,6 +58,16 @@ type QuotationReplyHandler interface {
 // forwarded message). It is rejected without any answer.
 var ErrReplyWrongSender = fmt.Errorf("%w: sender does not match customer", ErrReplyRejected)
 
+// AlreadyAnsweredError rejects a tap on a price the customer already answered. The first answer
+// stands; Text needs to know which one it was and whether staff were told about the change.
+type AlreadyAnsweredError struct {
+	Approved  bool
+	StaffTold bool
+}
+
+func (e *AlreadyAnsweredError) Error() string { return "the price was already answered" }
+func (e *AlreadyAnsweredError) Unwrap() error { return ErrReplyRejected }
+
 // CancelRequestHandler records a customer's "Cancel booking" tap for staff to confirm.
 // Errors follow the QuotationReplyHandler rules.
 type CancelRequestHandler interface {
@@ -229,8 +239,13 @@ func (h WebhookHandler) process(ctx context.Context, events ParsedWebhookEvents)
 			h.logger().Info("whatsapp button reply rejected",
 				"message_id", reply.MessageID, "action", payload.Action, "reason", err.Error())
 			if !errors.Is(err, ErrReplyWrongSender) {
-				h.answer(ctx, "ack:"+reply.MessageID, 0, reply.SenderDigits, fixedText(
-					ButtonReplyAnswer(payload.Action, false, HasArabic(reply.ButtonTitle))))
+				arabic := HasArabic(reply.ButtonTitle)
+				text := ButtonReplyAnswer(payload.Action, false, arabic)
+				var earlier *AlreadyAnsweredError
+				if errors.As(err, &earlier) {
+					text = AlreadyAnsweredAnswer(earlier.Approved, earlier.StaffTold, arabic)
+				}
+				h.answer(ctx, "ack:"+reply.MessageID, 0, reply.SenderDigits, fixedText(text))
 			}
 		default:
 			h.logger().Error("whatsapp button reply not processed",

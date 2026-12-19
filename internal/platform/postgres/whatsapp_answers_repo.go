@@ -128,21 +128,30 @@ func NewCancelRequestRepo(starter tenant.TxStarter, schemaLookup func(ctx contex
 }
 
 // RecordCancelRequest opens a request, or reopens a resolved one when the customer asks again.
-func (r *CancelRequestRepo) RecordCancelRequest(ctx context.Context, organizationID, workOrderID, providerMessageID string, at time.Time) error {
+func (r *CancelRequestRepo) RecordCancelRequest(ctx context.Context, organizationID, workOrderID, providerMessageID string, at time.Time) (bool, error) {
 	if !uuidRegex.MatchString(workOrderID) {
-		return woapp.ErrCancelRequestNotFound
+		return false, woapp.ErrCancelRequestNotFound
 	}
-	return withTenantTx(ctx, r.starter, r.schemaLookup, organizationID, func(ctx context.Context, tx tenant.Tx) error {
-		return tx.Exec(ctx, `
+	created := false
+	err := withTenantTx(ctx, r.starter, r.schemaLookup, organizationID, func(ctx context.Context, tx tenant.Tx) error {
+		var id string
+		err := tx.QueryRow(ctx, `
 INSERT INTO work_order_cancel_requests (work_order_id, requested_at, provider_message_id)
 VALUES ($1, $2, NULLIF($3, ''))
 ON CONFLICT (work_order_id) DO UPDATE
 SET requested_at = EXCLUDED.requested_at, provider_message_id = EXCLUDED.provider_message_id,
     resolved_at = NULL, resolved_by = NULL, resolution = NULL
 WHERE work_order_cancel_requests.resolved_at IS NOT NULL
-  AND work_order_cancel_requests.provider_message_id IS DISTINCT FROM EXCLUDED.provider_message_id`,
-			workOrderID, at.UTC(), strings.TrimSpace(providerMessageID))
+  AND work_order_cancel_requests.provider_message_id IS DISTINCT FROM EXCLUDED.provider_message_id
+RETURNING work_order_id::text`,
+			workOrderID, at.UTC(), strings.TrimSpace(providerMessageID)).Scan(&id)
+		if isNoRows(err) {
+			return nil
+		}
+		created = err == nil
+		return err
 	})
+	return created, err
 }
 
 const cancelRequestColumns = `

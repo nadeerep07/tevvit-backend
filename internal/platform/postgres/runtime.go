@@ -31,6 +31,7 @@ import (
 	"github.com/tevvit/tevvit-backend/internal/platform/httpserver"
 	"github.com/tevvit/tevvit-backend/internal/platform/integrations/email"
 	"github.com/tevvit/tevvit-backend/internal/platform/integrations/media"
+	"github.com/tevvit/tevvit-backend/internal/platform/integrations/webpush"
 	"github.com/tevvit/tevvit-backend/internal/platform/integrations/whatsapp"
 	"github.com/tevvit/tevvit-backend/internal/platform/tenant"
 )
@@ -66,6 +67,10 @@ type RuntimeConfig struct {
 	// WhatsAppAutoSend is true when the worker sends through Meta (provider meta with token and
 	// phone number ID). Until then "automatic" messages wait for staff like "ask first".
 	WhatsAppAutoSend bool
+	// WebPushPrivateKey (base64url, 32 bytes) turns on phone alerts for staff; empty keeps them off.
+	WebPushPrivateKey string
+	// WebPushClient replaces the HTTP client for push services in tests.
+	WebPushClient *http.Client
 	// System describes this deployment on the HQ health page.
 	System            httpserver.SystemInfo
 	ProvisionerConfig tenant.ProvisionerConfig
@@ -261,6 +266,7 @@ func BuildAPIRuntime(db *sql.DB, cfg RuntimeConfig, logger *slog.Logger) (*Runti
 		woapp.WithOrganizationConfigReader(rtOrgConfigAdapter{org: orgSvc}),
 		woapp.WithCustomerReader(rtCustomerSummaryAdapter{customers: custSvc}),
 		woapp.WithCancelRequestStore(NewCancelRequestRepo(starter, resolver.ResolveSchema)),
+		woapp.WithLateAnswerStore(NewLateAnswerRepo(starter, resolver.ResolveSchema)),
 	)
 	paySvc := payapp.NewService(
 		paymentRepo,
@@ -308,6 +314,16 @@ func BuildAPIRuntime(db *sql.DB, cfg RuntimeConfig, logger *slog.Logger) (*Runti
 	})
 	woSvc.SetEventNotifier(httpserver.WorkOrderMessageNotifier{Messages: notifSvc})
 
+	var staffPush *notifapp.StaffPush
+	if strings.TrimSpace(cfg.WebPushPrivateKey) != "" {
+		sender, err := webpush.NewSender(cfg.WebPushPrivateKey, "https://tevvit.com", cfg.WebPushClient)
+		if err != nil {
+			return nil, err
+		}
+		staffPush = notifapp.NewStaffPush(NewPushRepo(db), sender, logger)
+		woSvc.SetStaffNotifier(httpserver.StaffAlertNotifier{Push: staffPush})
+	}
+
 	reportsSvc := reportsapp.NewService(NewReportsRepo(starter, resolver.ResolveSchema), func(ctx context.Context, orgID string) (reportsapp.ShopSettings, error) {
 		org, err := orgSvc.GetOrganization(ctx, orgID)
 		if err != nil {
@@ -337,6 +353,7 @@ func BuildAPIRuntime(db *sql.DB, cfg RuntimeConfig, logger *slog.Logger) (*Runti
 		ReportsService:      reportsSvc,
 		TrackingService:     trackSvc,
 		NotificationService: notifSvc,
+		StaffPush:           staffPush,
 		MediaStorage:        mediaStorage,
 		CORSAllowedOrigins:  cfg.CORSAllowedOrigins,
 		TrustedProxies:      cfg.TrustedProxies,

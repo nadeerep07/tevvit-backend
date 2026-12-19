@@ -43,6 +43,28 @@ func ButtonReplyAnswer(action string, accepted, arabic bool) string {
 	return ""
 }
 
+// AlreadyAnsweredAnswer tells a customer which answer stands after they tap a button again.
+func AlreadyAnsweredAnswer(approved, staffTold, arabic bool) string {
+	switch {
+	case approved && staffTold && arabic:
+		return "لقد وافقت على هذا السعر من قبل، لذلك لم يتغير شيء بعد. أبلغنا المحل بأنك تريد الرفض وسيتواصل معك."
+	case approved && staffTold:
+		return "You already approved this price, so nothing has changed yet. We have told the shop that you now want to decline, and they will contact you."
+	case approved && arabic:
+		return "لقد وافقت على هذا السعر من قبل. لا حاجة لأي إجراء آخر."
+	case approved:
+		return "You already approved this price. There is nothing more to do."
+	case staffTold && arabic:
+		return "لقد رفضت هذا السعر من قبل، لذلك لم يتغير شيء بعد. أبلغنا المحل بأنك تريد الموافقة الآن وسيتواصل معك."
+	case staffTold:
+		return "You declined this price before, so nothing has changed yet. We have told the shop that you now want to approve, and they will contact you."
+	case arabic:
+		return "لقد رفضت هذا السعر من قبل. سيتواصل معك المحل بخصوص الخطوة التالية."
+	default:
+		return "You already declined this price. The shop will contact you about the next step."
+	}
+}
+
 // TypedMessageAnswer is sent (at most once a day) when a customer types instead of using the
 // buttons. Tevvit does not read or keep what they wrote, so it says so and points to the shop.
 func TypedMessageAnswer(shop ShopContact) string {

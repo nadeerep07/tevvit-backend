@@ -64,11 +64,13 @@ type Dependencies struct {
 	ReportsService      *reportsapp.Service
 	TrackingService     *trackapp.Service
 	NotificationService *notifapp.Service
-	MediaStorage        media.MediaStorage
-	CORSAllowedOrigins  []string
-	TrustedProxies      []string
-	LoginRateLimiter    *authtransport.AuthRateLimiter
-	RefreshRateLimiter  *authtransport.AuthRateLimiter
+	// StaffPush sends phone alerts to staff; nil turns them off.
+	StaffPush          *notifapp.StaffPush
+	MediaStorage       media.MediaStorage
+	CORSAllowedOrigins []string
+	TrustedProxies     []string
+	LoginRateLimiter   *authtransport.AuthRateLimiter
+	RefreshRateLimiter *authtransport.AuthRateLimiter
 	// LoginLockout locks an email or IP after repeated failed logins; nil uses the defaults.
 	LoginLockout    *authtransport.LoginLockout
 	WhatsAppWebhook whatsapp.WebhookHandler
@@ -352,6 +354,11 @@ func NewRouterWithDeps(deps Dependencies) http.Handler {
 	mux.Handle("POST /api/v1/organization/notifications/{id}/dismiss", authenticate(requireCSRF(requireShopActive(http.HandlerFunc(notifHandler.DismissNotification)))))
 	mux.Handle("POST /api/v1/organization/notifications/{id}/retry", authenticate(requireCSRF(requireShopActive(http.HandlerFunc(notifHandler.RetryNotification)))))
 
+	pushHandler := notiftransport.PushHandler{Push: deps.StaffPush}
+	mux.Handle("GET /api/v1/organization/push", authenticate(requireShopActive(http.HandlerFunc(pushHandler.Config))))
+	mux.Handle("POST /api/v1/organization/push-subscriptions", authenticate(requireCSRF(requireShopActive(requireWorkOrdersRead(http.HandlerFunc(pushHandler.Subscribe))))))
+	mux.Handle("POST /api/v1/organization/push-subscriptions/remove", authenticate(requireCSRF(requireShopActive(http.HandlerFunc(pushHandler.Unsubscribe)))))
+
 	// Authenticated Shop Service Categories endpoints
 	reportsHandler := reportstransport.Handler{Service: deps.ReportsService}
 	mux.Handle("GET /api/v1/organization/reports/sales", authenticate(requireShopActive(requireFinancialView(http.HandlerFunc(reportsHandler.Sales)))))
@@ -370,6 +377,8 @@ func NewRouterWithDeps(deps Dependencies) http.Handler {
 	mux.Handle("GET /api/v1/work-orders", authenticate(requireShopActive(requireWorkOrdersRead(http.HandlerFunc(woHandler.ListWorkOrders)))))
 	mux.Handle("POST /api/v1/work-orders", authenticate(requireCSRF(requireShopActive(requireWorkOrdersCreate(http.HandlerFunc(woHandler.CreateWorkOrder))))))
 	mux.Handle("GET /api/v1/work-orders/cancel-requests", authenticate(requireShopActive(requireWorkOrdersRead(http.HandlerFunc(woHandler.ListCancelRequests)))))
+	mux.Handle("GET /api/v1/work-orders/late-answers", authenticate(requireShopActive(requireWorkOrdersRead(http.HandlerFunc(woHandler.ListLateAnswers)))))
+	mux.Handle("POST /api/v1/work-orders/{id}/late-answer/resolve", authenticate(requireCSRF(requireShopActive(requireWorkOrdersRead(http.HandlerFunc(woHandler.ResolveLateAnswer))))))
 	mux.Handle("GET /api/v1/work-orders/{id}", authenticate(requireShopActive(requireWorkOrdersRead(http.HandlerFunc(woHandler.GetWorkOrder)))))
 	mux.Handle("GET /api/v1/work-orders/{id}/cancel-request", authenticate(requireShopActive(requireWorkOrdersRead(http.HandlerFunc(woHandler.GetCancelRequest)))))
 	mux.Handle("POST /api/v1/work-orders/{id}/cancel-request/resolve", authenticate(requireCSRF(requireShopActive(requireWorkOrdersRead(http.HandlerFunc(woHandler.ResolveCancelRequest))))))

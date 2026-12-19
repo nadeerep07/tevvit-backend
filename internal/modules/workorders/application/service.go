@@ -220,6 +220,8 @@ type Service struct {
 	payments     PaymentReader
 	events       WorkOrderEventNotifier
 	cancelReqs   CancelRequestStore
+	lateAnswers  LateAnswerStore
+	staff        StaffNotifier
 	now          func() time.Time
 }
 
