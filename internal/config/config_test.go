@@ -29,8 +29,8 @@ func TestLoad_LocalDefaults(t *testing.T) {
 	if got := cfg.SessionPolicies["owner_admin"]; got.AccessTokenTTL != 10*time.Minute || got.IdleTimeout != 15*time.Minute || got.AbsoluteTimeout != 8*time.Hour {
 		t.Fatalf("Owner Admin session policy = %+v, want 10m/15m/8h", got)
 	}
-	if got := cfg.SessionPolicies["workspace"]; got.AccessTokenTTL != 15*time.Minute || got.IdleTimeout != 30*time.Minute || got.AbsoluteTimeout != 12*time.Hour {
-		t.Fatalf("Workspace session policy = %+v, want 15m/30m/12h", got)
+	if got := cfg.SessionPolicies["workspace"]; got.AccessTokenTTL != 15*time.Minute || got.IdleTimeout != 2*time.Hour || got.AbsoluteTimeout != 12*time.Hour {
+		t.Fatalf("Workspace session policy = %+v, want 15m/2h/12h", got)
 	}
 	if got := cfg.SessionPolicies["mobile"]; got.AccessTokenTTL != 15*time.Minute || got.IdleTimeout != 30*time.Minute || got.AbsoluteTimeout != 12*time.Hour {
 		t.Fatalf("Mobile session policy = %+v, want 15m/30m/12h", got)

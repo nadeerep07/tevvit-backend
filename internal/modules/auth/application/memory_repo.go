@@ -215,7 +215,7 @@ func (r *InMemorySessionRepository) Rotate(_ context.Context, oldSessionID strin
 	if !ok {
 		return domain.ErrInvalidToken
 	}
-	if old.RotatedAt != nil || old.RevokedAt != nil {
+	if old.Reused(rotatedAt.UTC(), newSession.RotationGrace) {
 		r.revokeFamilyLocked(old.TokenFamilyID, rotatedAt)
 		return domain.ErrRefreshTokenReused
 	}
@@ -238,8 +238,10 @@ func (r *InMemorySessionRepository) Rotate(_ context.Context, oldSessionID strin
 	}
 	newSession.LastActivityAt = old.LastActivityAt
 
-	old.RotatedAt = &ts
-	r.byID[oldSessionID] = old
+	if old.RotatedAt == nil { // a second use must not extend the grace period
+		old.RotatedAt = &ts
+		r.byID[oldSessionID] = old
+	}
 
 	r.byID[newSession.ID] = cloneSession(newSession)
 	r.idByHash[newSession.RefreshTokenHash] = newSession.ID

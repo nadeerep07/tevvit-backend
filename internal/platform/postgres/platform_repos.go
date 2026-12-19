@@ -913,7 +913,7 @@ WHERE refresh_token_hash = $1`,
 
 // Rotate atomically locks the previous session row with SELECT ... FOR UPDATE, checks for refresh
 // token reuse, marks the old session rotated, and inserts newSession.
-// If the old session was already rotated or revoked, the entire token family is revoked atomically
+// If the old session was revoked, or rotated longer ago than newSession.RotationGrace, the entire token family is revoked atomically
 // and authdomain.ErrRefreshTokenReused is returned.
 func (r *SessionRepo) Rotate(ctx context.Context, oldSessionID string, rotatedAt time.Time, newSession authdomain.Session) error {
 	tx, err := r.db.BeginTx(ctx, nil)
@@ -951,7 +951,14 @@ FOR UPDATE`,
 	}
 
 	ts := rotatedAt.UTC()
-	if oldRotatedAt.Valid || oldRevokedAt.Valid {
+	old := authdomain.Session{}
+	if oldRotatedAt.Valid {
+		old.RotatedAt = &oldRotatedAt.Time
+	}
+	if oldRevokedAt.Valid {
+		old.RevokedAt = &oldRevokedAt.Time
+	}
+	if old.Reused(ts, newSession.RotationGrace) {
 		if _, err := tx.ExecContext(ctx, `
 UPDATE platform.sessions
 SET revoked_at = COALESCE(revoked_at, $1)
@@ -985,7 +992,7 @@ WHERE token_family_id = $2`,
 
 	if _, err := tx.ExecContext(ctx, `
 UPDATE platform.sessions
-SET rotated_at = $1
+SET rotated_at = COALESCE(rotated_at, $1)
 WHERE id = $2`,
 		ts,
 		oldSessionID,

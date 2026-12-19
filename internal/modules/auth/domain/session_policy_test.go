@@ -9,10 +9,10 @@ import (
 func TestDefaultSessionPolicies(t *testing.T) {
 	policies := DefaultSessionPolicies()
 	want := map[SessionPolicyKey]SessionPolicy{
-		SessionPolicyHQ:        {5 * time.Minute, 10 * time.Minute, 4 * time.Hour},
-		SessionPolicyOwner:     {10 * time.Minute, 15 * time.Minute, 8 * time.Hour},
-		SessionPolicyWorkspace: {15 * time.Minute, 30 * time.Minute, 12 * time.Hour},
-		SessionPolicyMobile:    {15 * time.Minute, 30 * time.Minute, 12 * time.Hour},
+		SessionPolicyHQ:        {5 * time.Minute, 10 * time.Minute, 4 * time.Hour, 0},
+		SessionPolicyOwner:     {10 * time.Minute, 15 * time.Minute, 8 * time.Hour, 0},
+		SessionPolicyWorkspace: {15 * time.Minute, 2 * time.Hour, 12 * time.Hour, 10 * time.Second},
+		SessionPolicyMobile:    {15 * time.Minute, 30 * time.Minute, 12 * time.Hour, 0},
 	}
 	if err := policies.Validate(); err != nil {
 		t.Fatalf("default policy validation: %v", err)

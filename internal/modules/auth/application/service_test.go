@@ -176,7 +176,7 @@ func TestService_ConcurrentRefreshCannotKeepReplayedFamilyAlive(t *testing.T) {
 	now := time.Date(2026, 12, 11, 10, 0, 0, 0, time.UTC)
 	svc, users, _, hasher, _ := newTestAuthService(t, &now)
 	seedTestUser(t, users, hasher, "u-concurrent", "concurrent@shop.test", "StrongPass!123", true, false, "org-1", domain.RoleTechnician)
-	login, err := svc.Login(context.Background(), LoginInput{Email: "concurrent@shop.test", Password: "StrongPass!123"})
+	login, err := svc.Login(context.Background(), LoginInput{Email: "concurrent@shop.test", Password: "StrongPass!123", SessionPolicyKey: domain.SessionPolicyOwner})
 	if err != nil {
 		t.Fatalf("Login(): %v", err)
 	}
@@ -266,10 +266,10 @@ func TestService_RefreshPreservesIdleAndAbsoluteDeadlines(t *testing.T) {
 	if !rotated.LastActivityAt.Equal(initial.LastActivityAt) {
 		t.Fatalf("refresh changed last activity: got %s, want %s", rotated.LastActivityAt, initial.LastActivityAt)
 	}
-	if !refreshed.IdleExpiresAt.Equal(initial.LastActivityAt.Add(30 * time.Minute)) {
-		t.Fatalf("refresh idle deadline = %s, want original idle deadline %s", refreshed.IdleExpiresAt, initial.LastActivityAt.Add(30*time.Minute))
+	if !refreshed.IdleExpiresAt.Equal(initial.LastActivityAt.Add(2 * time.Hour)) {
+		t.Fatalf("refresh idle deadline = %s, want original idle deadline %s", refreshed.IdleExpiresAt, initial.LastActivityAt.Add(2*time.Hour))
 	}
-	now = initial.LastActivityAt.Add(30 * time.Minute)
+	now = initial.LastActivityAt.Add(2 * time.Hour)
 	if _, err := svc.Refresh(ctx, refreshed.RefreshToken); !errors.Is(err, domain.ErrSessionIdleExpired) {
 		t.Fatalf("refresh after idle timeout = %v, want ErrSessionIdleExpired", err)
 	}
@@ -377,4 +377,69 @@ func TestService_Me(t *testing.T) {
 	if len(me.Permissions) == 0 {
 		t.Fatal("expected non-empty permissions for OWNER")
 	}
+}
+
+// Staff who reload the page twice quickly send the same refresh token twice. Workspace accepts that
+// for ten seconds; afterwards, or once signed out, the token is treated as stolen.
+func TestService_WorkspaceAcceptsAQuickDoubleRefreshOnly(t *testing.T) {
+	ctx := context.Background()
+	setup := func(t *testing.T) (*Service, *time.Time, AuthResult) {
+		now := time.Date(2026, 12, 11, 10, 0, 0, 0, time.UTC)
+		svc, users, _, hasher, _ := newTestAuthService(t, &now)
+		seedTestUser(t, users, hasher, "u-1", "tech@shop.test", "StrongPass!123", true, false, "org-1", domain.RoleTechnician)
+		login, err := svc.Login(ctx, LoginInput{Email: "tech@shop.test", Password: "StrongPass!123"})
+		if err != nil {
+			t.Fatalf("Login(): %v", err)
+		}
+		return svc, &now, login
+	}
+
+	t.Run("quick second refresh keeps both sessions", func(t *testing.T) {
+		svc, now, login := setup(t)
+		first, err := svc.Refresh(ctx, login.RefreshToken)
+		if err != nil {
+			t.Fatal(err)
+		}
+		*now = now.Add(9 * time.Second)
+		second, err := svc.Refresh(ctx, login.RefreshToken)
+		if err != nil {
+			t.Fatalf("second refresh after 9s: %v", err)
+		}
+		for _, r := range []AuthResult{first, second} {
+			if err := svc.ValidateSession(ctx, r.Identity.SessionID); err != nil {
+				t.Fatalf("session should still be valid: %v", err)
+			}
+		}
+		// The second use does not extend the ten seconds, and a late replay ends everything.
+		*now = now.Add(2 * time.Second)
+		if _, err := svc.Refresh(ctx, login.RefreshToken); !errors.Is(err, domain.ErrRefreshTokenReused) {
+			t.Fatalf("third refresh after 11s = %v, want ErrRefreshTokenReused", err)
+		}
+		for _, r := range []AuthResult{first, second} {
+			if err := svc.ValidateSession(ctx, r.Identity.SessionID); err == nil {
+				t.Fatal("a late replay must end every session of this sign-in")
+			}
+		}
+	})
+
+	t.Run("signing out cannot be undone", func(t *testing.T) {
+		svc, now, login := setup(t)
+		first, err := svc.Refresh(ctx, login.RefreshToken)
+		if err != nil {
+			t.Fatal(err)
+		}
+		second, err := svc.Refresh(ctx, login.RefreshToken)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := svc.Logout(ctx, second.Identity.SessionID); err != nil {
+			t.Fatal(err)
+		}
+		*now = now.Add(time.Second)
+		for _, token := range []string{login.RefreshToken, first.RefreshToken, second.RefreshToken} {
+			if _, err := svc.Refresh(ctx, token); !errors.Is(err, domain.ErrRefreshTokenReused) {
+				t.Fatalf("refresh after sign-out = %v, want ErrRefreshTokenReused", err)
+			}
+		}
+	})
 }

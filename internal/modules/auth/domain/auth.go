@@ -237,6 +237,7 @@ type Session struct {
 	AbsoluteExpiresAt    time.Time
 	LastActivityAt       time.Time
 	PolicyIdleTimeout    time.Duration // Resolved from server configuration for atomic rotation checks.
+	RotationGrace        time.Duration // Resolved from server configuration for atomic rotation checks.
 	RotatedAt            *time.Time
 	RevokedAt            *time.Time
 	ExpiresAt            time.Time
@@ -250,6 +251,15 @@ func (s Session) IsActive(now time.Time) bool {
 		absoluteExpiry = s.ExpiresAt
 	}
 	return s.RotatedAt == nil && s.RevokedAt == nil && now.Before(s.ExpiresAt) && now.Before(absoluteExpiry)
+}
+
+// Reused reports whether presenting this session's refresh token at now is a replay: it was revoked,
+// or replaced longer than grace ago.
+func (s Session) Reused(now time.Time, grace time.Duration) bool {
+	if s.RevokedAt != nil {
+		return true
+	}
+	return s.RotatedAt != nil && (grace <= 0 || now.Sub(*s.RotatedAt) > grace)
 }
 
 // ExpiryError returns the reason an otherwise active session has reached an expiry boundary.

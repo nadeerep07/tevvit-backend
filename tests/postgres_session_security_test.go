@@ -170,3 +170,80 @@ FROM platform.sessions WHERE refresh_token_hash = $1`, security.HashRefreshToken
 	}
 	_ = adminID // The seeded user is tracked by setupPhaseBTestEnv cleanup.
 }
+
+// The same rules against real PostgreSQL: Workspace survives a quick double refresh, also when both
+// arrive at once; a late replay ends the sign-in; signing out is final.
+func TestPGSessionSecurity_WorkspaceQuickDoubleRefresh(t *testing.T) {
+	env, _ := setupPhaseCTestEnv(t, "none", "mock")
+	shop := newShop(t, env, "doublerefresh")
+	var email string
+	if err := env.db.QueryRowContext(env.ctx, `SELECT u.email FROM platform.users u JOIN platform.organization_memberships m ON m.user_id = u.id WHERE m.organization_id = $1`, shop.orgID).Scan(&email); err != nil {
+		t.Fatal(err)
+	}
+	type tokens struct {
+		Access  string `json:"access_token"`
+		Refresh string `json:"refresh_token"`
+		Idle    string `json:"idle_expires_at"`
+	}
+	login := func() (out tokens) {
+		t.Helper()
+		body := fmt.Sprintf(`{"email":%q,"password":"PermPass!2026Msg1","audience":"shop","organization_id":%q,"client_type":"mobile"}`, email, shop.orgID)
+		code, raw := env.doHTTP(http.MethodPost, "/api/v1/auth/login", "", body)
+		if code != http.StatusOK {
+			t.Fatalf("login = %d %s", code, raw)
+		}
+		_ = json.Unmarshal(raw, &out)
+		if _, err := env.db.ExecContext(env.ctx, `UPDATE platform.sessions SET policy_key = 'workspace' WHERE refresh_token_hash = $1`, security.HashRefreshToken(out.Refresh)); err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+	refresh := func(token string) (code int, out tokens) {
+		code, raw := env.doHTTP(http.MethodPost, "/api/v1/auth/refresh", "", fmt.Sprintf(`{"refresh_token":%q}`, token))
+		_ = json.Unmarshal(raw, &out)
+		return code, out
+	}
+	me := func(tok tokens) int {
+		code, _ := env.doHTTP(http.MethodGet, "/api/v1/me", tok.Access, "")
+		return code
+	}
+
+	start := login()
+	type result struct {
+		code int
+		tok  tokens
+	}
+	both := make(chan result, 2)
+	for range 2 {
+		go func() {
+			code, tok := refresh(start.Refresh)
+			both <- result{code, tok}
+		}()
+	}
+	a, b := <-both, <-both
+	if a.code != http.StatusOK || b.code != http.StatusOK || me(a.tok) != http.StatusOK || me(b.tok) != http.StatusOK {
+		t.Fatalf("double refresh = %d and %d, want both signed in", a.code, b.code)
+	}
+	if idle, err := time.Parse(time.RFC3339, a.tok.Idle); err != nil || time.Until(idle) < 119*time.Minute || time.Until(idle) > 2*time.Hour {
+		t.Fatalf("idle limit ends at %q, want about two hours from now", a.tok.Idle)
+	}
+
+	if _, err := env.db.ExecContext(env.ctx, `UPDATE platform.sessions SET rotated_at = rotated_at - INTERVAL '11 seconds' WHERE refresh_token_hash = $1`, security.HashRefreshToken(start.Refresh)); err != nil {
+		t.Fatal(err)
+	}
+	if code, _ := refresh(start.Refresh); code != http.StatusUnauthorized {
+		t.Fatalf("late replay = %d, want 401", code)
+	}
+	if me(a.tok) != http.StatusUnauthorized || me(b.tok) != http.StatusUnauthorized {
+		t.Fatal("a late replay must end every session of this sign-in")
+	}
+
+	start = login()
+	_, next := refresh(start.Refresh)
+	if code, raw := env.doHTTP(http.MethodPost, "/api/v1/auth/logout", next.Access, `{}`); code >= 300 {
+		t.Fatalf("logout = %d %s", code, raw)
+	}
+	if code, _ := refresh(start.Refresh); code != http.StatusUnauthorized {
+		t.Fatalf("refresh after sign-out = %d, want 401", code)
+	}
+}

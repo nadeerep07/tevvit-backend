@@ -21,6 +21,9 @@ type SessionPolicy struct {
 	AccessTokenTTL  time.Duration
 	IdleTimeout     time.Duration
 	AbsoluteTimeout time.Duration
+	// RotationGrace accepts a refresh token again for this long after it was replaced, so a page
+	// reloaded twice quickly stays signed in. Zero treats every second use as a stolen token.
+	RotationGrace time.Duration
 }
 
 // SessionPolicies holds the application-specific session limits.
@@ -31,7 +34,7 @@ func DefaultSessionPolicies() SessionPolicies {
 	return SessionPolicies{
 		SessionPolicyHQ:        {AccessTokenTTL: 5 * time.Minute, IdleTimeout: 10 * time.Minute, AbsoluteTimeout: 4 * time.Hour},
 		SessionPolicyOwner:     {AccessTokenTTL: 10 * time.Minute, IdleTimeout: 15 * time.Minute, AbsoluteTimeout: 8 * time.Hour},
-		SessionPolicyWorkspace: {AccessTokenTTL: 15 * time.Minute, IdleTimeout: 30 * time.Minute, AbsoluteTimeout: 12 * time.Hour},
+		SessionPolicyWorkspace: {AccessTokenTTL: 15 * time.Minute, IdleTimeout: 2 * time.Hour, AbsoluteTimeout: 12 * time.Hour, RotationGrace: 10 * time.Second},
 		SessionPolicyMobile:    {AccessTokenTTL: 15 * time.Minute, IdleTimeout: 30 * time.Minute, AbsoluteTimeout: 12 * time.Hour},
 	}
 }

@@ -419,13 +419,16 @@ func (s *Service) Refresh(ctx context.Context, rawRefreshToken string) (AuthResu
 		return AuthResult{}, err
 	}
 
-	// Reuse detection: any presentation of an already rotated or revoked token revokes the entire family.
-	if session.RotatedAt != nil || session.RevokedAt != nil {
+	// Reuse detection: a revoked token, or one replaced longer ago than the app's short grace period
+	// (a page reloaded before the new cookie arrived), revokes the entire family.
+	if session.Reused(now, policy.RotationGrace) {
 		_ = s.sessions.RevokeByTokenFamily(ctx, session.TokenFamilyID, now)
 		return AuthResult{}, domain.ErrRefreshTokenReused
 	}
 
-	if err := session.ExpiryError(now, policy); err != nil {
+	unrotated := *session
+	unrotated.RotatedAt = nil // within the grace period only the time limits matter
+	if err := unrotated.ExpiryError(now, policy); err != nil {
 		return AuthResult{}, err
 	}
 	if !now.Before(session.ExpiresAt) {
@@ -470,6 +473,7 @@ func (s *Service) Refresh(ctx context.Context, rawRefreshToken string) (AuthResu
 		PolicyKey:            policyKey,
 		AbsoluteExpiresAt:    session.AbsoluteExpiresAt,
 		LastActivityAt:       session.LastActivityAt,
+		RotationGrace:        policy.RotationGrace,
 		PolicyIdleTimeout:    policy.IdleTimeout,
 		ExpiresAt:            refreshExpiresAt,
 		CreatedAt:            now,
@@ -586,12 +590,20 @@ func (s *Service) sessionPolicy(audience domain.Audience, requested domain.Sessi
 	return key, policy, nil
 }
 
-// Logout revokes the current session.
+// Logout ends this sign-in: the current session and every token it was refreshed from or into, so
+// nothing can be refreshed back to life during the rotation grace period.
 func (s *Service) Logout(ctx context.Context, sessionID string) error {
 	if strings.TrimSpace(sessionID) == "" {
 		return nil
 	}
-	return s.sessions.RevokeByID(ctx, sessionID, s.now().UTC())
+	session, err := s.sessions.FindByID(ctx, sessionID)
+	if err != nil {
+		return err
+	}
+	if session == nil {
+		return nil
+	}
+	return s.sessions.RevokeByTokenFamily(ctx, session.TokenFamilyID, s.now().UTC())
 }
 
 // LogoutAll revokes all sessions belonging to the user.
