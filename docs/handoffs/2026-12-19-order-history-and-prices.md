@@ -1,6 +1,6 @@
 # Handoff: order timeline, prices, loading and message count (2026-12-19)
 
-Status: `Tested`, not deployed. Reported by the founder from the live Workspace app.
+Status: `Deployed` in build 202612192318. Reported by the founder from the live Workspace app.
 
 - **Timeline.** Order history was kept only in API memory, so it was lost at every restart. It is now stored in `work_order_history` (tenant migration `00010`), with a backfill from the records of existing orders. Workspace and Business show the same timeline with who did what, prices and payments. The assigned technician, previously always null in the API, is now returned.
 - **Prices.** Quotation lines were never stored, so parts and service showed 0 after a restart. They are now stored in `quotations.line_items`. An extra charge used to replace the agreed price; the form now shows agreed + extra = new total and sends every line. Replacing the whole price is a separate choice with a warning. Approving a price marks earlier approved ones `SUPERSEDED` ("Replaced"), and the payment status is recalculated against the new total.

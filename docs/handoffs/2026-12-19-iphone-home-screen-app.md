@@ -1,6 +1,6 @@
 # Handoff: iPhone home screen app (2026-12-19)
 
-Status: `Tested`, not deployed. Reported by the founder from an iPhone with iOS 27.2.
+Status: `Deployed` in build 202612192318. Reported by the founder from an iPhone with iOS 27.2.
 
 - **Signed out after 2-3 minutes.** Production records show the sequence: sign-in in Chrome, then the home screen app started with a copy of Chrome's cookies and rotated the refresh token, then Chrome used its old copy. Reuse detection revoked both. Now the app sends `separate_session` on its first start (detected by `navigator.standalone`) and gets its own token family with the same time limits; the browser's token stays valid. An outdated copy is refused without touching the browser. Audited as `HOME_SCREEN_APP_SIGNED_IN`. Workspace and Business only.
 - **Lost refresh answers.** In Workspace and Business web, an old refresh token is accepted again if nothing issued after it was ever used (`sessions.first_used_at`, platform migration `00013`); the unused sessions are revoked. Once a successor has been used, a replay still revokes the sign-in. HQ and mobile stay strict.
