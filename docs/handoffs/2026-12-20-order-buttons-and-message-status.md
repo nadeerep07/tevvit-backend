@@ -1,6 +1,6 @@
 # Order buttons and live WhatsApp status (2026-12-20)
 
-Status: `Tested`, not deployed. No database change.
+Status: `Deployed` in build 202612200020. No database change.
 
 ## Why
 First live template message (TST-000003): created 18:29:23 UTC, accepted by Meta on the first attempt, reported delivered 18:30:20 UTC. The worker checks every 2 seconds, so most of the ~55 seconds is after hand-over to Meta or on the way to the phone; the exact hand-over time was not recorded. The screen kept showing "Sending" because it never looked again.
