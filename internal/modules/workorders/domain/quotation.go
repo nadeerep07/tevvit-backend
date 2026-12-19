@@ -141,6 +141,48 @@ func (q Quotation) CanDecide(now time.Time) bool {
 	return true
 }
 
+// SameOffer reports whether two quotations are the same to the customer: same lines, discount, tax,
+// total and note. Agreeing to one then means agreeing to the other.
+func (q Quotation) SameOffer(o Quotation) bool {
+	if q.TotalMinor != o.TotalMinor || q.CurrencyCode != o.CurrencyCode || q.DiscountMinor != o.DiscountMinor ||
+		q.TaxMinor != o.TaxMinor || q.ServiceChargeMinor != o.ServiceChargeMinor || q.PartsChargeMinor != o.PartsChargeMinor ||
+		q.Notes != o.Notes || q.Diagnosis != o.Diagnosis || len(q.LineItems) != len(o.LineItems) {
+		return false
+	}
+	for i, l := range q.LineItems {
+		m := o.LineItems[i]
+		if l.Description != m.Description || l.Quantity != m.Quantity || l.UnitPriceMinor != m.UnitPriceMinor {
+			return false
+		}
+	}
+	return true
+}
+
+// PriceLines returns the lines shown to the customer next to the total. Older quotations without
+// stored lines use their service and parts charges. It returns nil when the parts would not add up
+// to the total, so a customer never sees amounts that contradict the price.
+func (q Quotation) PriceLines() []QuotationLineItem {
+	lines := q.LineItems
+	if len(lines) == 0 {
+		for _, c := range []QuotationLineItem{
+			{Description: "Service", Quantity: 1, LineTotalMinor: q.ServiceChargeMinor},
+			{Description: "Parts", Quantity: 1, LineTotalMinor: q.PartsChargeMinor},
+		} {
+			if c.LineTotalMinor > 0 {
+				lines = append(lines, c)
+			}
+		}
+	}
+	var sum int64
+	for _, l := range lines {
+		sum += l.LineTotalMinor
+	}
+	if len(lines) == 0 || sum-q.DiscountMinor+q.TaxMinor != q.TotalMinor {
+		return nil
+	}
+	return lines
+}
+
 // Validate enforces financial and structural invariants on a Quotation entity.
 func (q Quotation) Validate() error {
 	if strings.TrimSpace(q.OrganizationID) == "" {

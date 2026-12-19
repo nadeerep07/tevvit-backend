@@ -68,9 +68,9 @@ func fromCustomer(actor domain.ActorType) bool {
 
 // lateAnswer handles a customer's answer to a price that was already answered. It returns nil when
 // the price is no longer the one that counts, so the caller gives the normal refusal.
-func (s *Service) lateAnswer(ctx context.Context, orgID string, q domain.Quotation, now domain.QuotationDecision, sourceKey string) error {
+func (s *Service) lateAnswer(ctx context.Context, orgID string, q domain.Quotation, now domain.QuotationDecision, sourceKey string) (*pendingAlert, error) {
 	if s.lateAnswers == nil {
-		return nil
+		return nil, nil
 	}
 	var earlier domain.QuotationDecision
 	switch q.Status {
@@ -80,46 +80,47 @@ func (s *Service) lateAnswer(ctx context.Context, orgID string, q domain.Quotati
 		earlier = domain.QuotationDecisionRejected
 		all, err := s.quotations.ListByWorkOrder(ctx, orgID, q.WorkOrderID)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		for _, other := range all {
 			if other.Version > q.Version {
-				return nil
+				return nil, nil
 			}
 		}
 	default:
-		return nil
+		return nil, nil
 	}
 	wo, err := s.workOrders.GetByID(ctx, orgID, q.WorkOrderID)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if wo == nil {
-		return nil
+		return nil, nil
 	}
 	switch wo.Status {
 	case domain.StatusDelivered, domain.StatusClosed, domain.StatusCancelled, domain.StatusReturnPending, domain.StatusServiceNotPossible:
-		return nil
+		return nil, nil
 	}
 	if now == earlier {
 		// Back to the answer that stands: nothing left to call about.
 		if err := s.lateAnswers.ResolveLateAnswer(ctx, orgID, wo.ID, "", s.now().UTC()); err != nil && !errors.Is(err, ErrLateAnswerNotFound) {
-			return err
+			return nil, err
 		}
-		return &AlreadyAnsweredError{Earlier: earlier}
+		return nil, &AlreadyAnsweredError{Earlier: earlier}
 	}
 	created, err := s.lateAnswers.RecordLateAnswer(ctx, orgID, wo.ID, q.ID, now, sourceKey, s.now().UTC())
 	if err != nil {
-		return err
+		return nil, err
 	}
+	var alert *pendingAlert
 	if created {
 		kind := StaffAlertWantsToDecline
 		if now == domain.QuotationDecisionApproved {
 			kind = StaffAlertWantsToApprove
 		}
-		s.alertStaff(ctx, orgID, kind, *wo, q.TotalMinor, q.CurrencyCode)
+		alert = &pendingAlert{kind, *wo, q.TotalMinor, q.CurrencyCode}
 	}
-	return &AlreadyAnsweredError{Earlier: earlier, StaffTold: true}
+	return alert, &AlreadyAnsweredError{Earlier: earlier, StaffTold: true}
 }
 
 // ListLateAnswers returns customers who changed their mind about a price.

@@ -2,6 +2,7 @@ package application
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -53,6 +54,14 @@ type QuotationLineItemInput struct {
 	CurrencyCode   string
 }
 
+// Limits far above any real repair price; they keep sums from overflowing.
+const (
+	maxPriceMinor   int64 = 1_000_000_000_000
+	maxLineQuantity       = 100_000
+)
+
+var errPriceTooLarge = fmt.Errorf("%w: the amount is too large", domain.ErrInvalidQuotation)
+
 // CreateQuotationInput contains fields for issuing a new or revised quotation version.
 type CreateQuotationInput struct {
 	ServiceChargeMinor int64
@@ -68,6 +77,10 @@ type CreateQuotationInput struct {
 	ActorUserID        string
 	ActorName          string
 	IdempotencyKey     string
+	// ExpectedVersion, when set, refuses the price if the order changed since staff looked at it.
+	ExpectedVersion int
+	// SkipCustomerMessage saves the price without a WhatsApp message; staff tell the customer.
+	SkipCustomerMessage bool
 }
 
 // RecordQuotationResponseInput captures an approve or reject decision for a specific quotation.
@@ -107,6 +120,19 @@ func (s *Service) CreateInspection(ctx context.Context, organizationID, workOrde
 		return domain.Inspection{}, err
 	}
 
+	var ins domain.Inspection
+	err := s.InOrderTx(ctx, orgID, woID, func(ctx context.Context) error {
+		var err error
+		ins, err = s.createInspection(ctx, orgID, woID, in)
+		return err
+	})
+	if err != nil {
+		return domain.Inspection{}, err
+	}
+	return ins, nil
+}
+
+func (s *Service) createInspection(ctx context.Context, orgID, woID string, in CreateInspectionInput) (domain.Inspection, error) {
 	idemKey := strings.TrimSpace(in.IdempotencyKey)
 	if idemKey != "" {
 		existing, err := s.inspections.GetIdempotency(ctx, orgID, woID, idemKey)
@@ -251,7 +277,9 @@ func (s *Service) CreateInspection(ctx context.Context, organizationID, workOrde
 		}
 	}
 	if idemKey != "" {
-		_ = s.inspections.SaveIdempotency(ctx, orgID, woID, idemKey, ins)
+		if err := s.inspections.SaveIdempotency(ctx, orgID, woID, idemKey, ins); err != nil {
+			return domain.Inspection{}, err
+		}
 	}
 	return ins, nil
 }
@@ -268,23 +296,43 @@ func (s *Service) CreateQuotation(ctx context.Context, organizationID, workOrder
 		return domain.Quotation{}, err
 	}
 
+	var q domain.Quotation
+	var ready *WorkOrderEvent
+	err := s.InOrderTx(ctx, orgID, woID, func(ctx context.Context) error {
+		var err error
+		q, ready, err = s.createQuotation(ctx, orgID, woID, in)
+		return err
+	})
+	if err != nil {
+		return domain.Quotation{}, err
+	}
+	if ready != nil && !in.SkipCustomerMessage {
+		s.emit(ctx, orgID, *ready)
+	}
+	return q, nil
+}
+
+func (s *Service) createQuotation(ctx context.Context, orgID, woID string, in CreateQuotationInput) (domain.Quotation, *WorkOrderEvent, error) {
 	idemKey := strings.TrimSpace(in.IdempotencyKey)
 	if idemKey != "" {
 		existing, err := s.quotations.GetCreateIdempotency(ctx, orgID, woID, idemKey)
 		if err != nil {
-			return domain.Quotation{}, err
+			return domain.Quotation{}, nil, err
 		}
 		if existing != nil {
-			return *existing, nil
+			return *existing, nil, nil
 		}
 	}
 
 	wo, err := s.workOrders.GetByID(ctx, orgID, woID)
 	if err != nil {
-		return domain.Quotation{}, err
+		return domain.Quotation{}, nil, err
 	}
 	if wo == nil {
-		return domain.Quotation{}, domain.ErrWorkOrderNotFound
+		return domain.Quotation{}, nil, domain.ErrWorkOrderNotFound
+	}
+	if in.ExpectedVersion > 0 && wo.Version != in.ExpectedVersion {
+		return domain.Quotation{}, nil, domain.ErrVersionConflict
 	}
 
 	currency := strings.ToUpper(strings.TrimSpace(in.CurrencyCode))
@@ -292,7 +340,7 @@ func (s *Service) CreateQuotation(ctx context.Context, organizationID, workOrder
 		currency = wo.CurrencyCode
 	}
 	if currency != wo.CurrencyCode {
-		return domain.Quotation{}, fmt.Errorf("%w: quotation currency %q must match work order currency %q", domain.ErrInvalidQuotation, currency, wo.CurrencyCode)
+		return domain.Quotation{}, nil, fmt.Errorf("%w: quotation currency %q must match work order currency %q", domain.ErrInvalidQuotation, currency, wo.CurrencyCode)
 	}
 
 	var lineItems []domain.QuotationLineItem
@@ -301,21 +349,27 @@ func (s *Service) CreateQuotation(ctx context.Context, organizationID, workOrder
 		lineItems = make([]domain.QuotationLineItem, 0, len(in.LineItems))
 		for _, li := range in.LineItems {
 			if li.Quantity < 1 || li.UnitPriceMinor < 0 || strings.TrimSpace(li.Description) == "" {
-				return domain.Quotation{}, fmt.Errorf("%w: invalid line item", domain.ErrInvalidQuotation)
+				return domain.Quotation{}, nil, fmt.Errorf("%w: invalid line item", domain.ErrInvalidQuotation)
 			}
 			liCur := strings.ToUpper(strings.TrimSpace(li.CurrencyCode))
 			if liCur == "" {
 				liCur = currency
 			}
 			if liCur != currency {
-				return domain.Quotation{}, fmt.Errorf("%w: line item currency %q must match %q", domain.ErrInvalidQuotation, liCur, currency)
+				return domain.Quotation{}, nil, fmt.Errorf("%w: line item currency %q must match %q", domain.ErrInvalidQuotation, liCur, currency)
 			}
 			liID, err := newUUIDv4()
 			if err != nil {
-				return domain.Quotation{}, err
+				return domain.Quotation{}, nil, err
+			}
+			if li.Quantity > maxLineQuantity || li.UnitPriceMinor > maxPriceMinor {
+				return domain.Quotation{}, nil, errPriceTooLarge
 			}
 			lineTotal := int64(li.Quantity) * li.UnitPriceMinor
 			subtotalMinor += lineTotal
+			if subtotalMinor > maxPriceMinor {
+				return domain.Quotation{}, nil, errPriceTooLarge
+			}
 			lineItems = append(lineItems, domain.QuotationLineItem{
 				ID:             liID,
 				Description:    strings.TrimSpace(li.Description),
@@ -327,20 +381,30 @@ func (s *Service) CreateQuotation(ctx context.Context, organizationID, workOrder
 		}
 	} else {
 		if in.ServiceChargeMinor < 0 || in.PartsChargeMinor < 0 {
-			return domain.Quotation{}, fmt.Errorf("%w: charges must be >= 0", domain.ErrInvalidQuotation)
+			return domain.Quotation{}, nil, fmt.Errorf("%w: charges must be >= 0", domain.ErrInvalidQuotation)
+		}
+		if in.ServiceChargeMinor > maxPriceMinor || in.PartsChargeMinor > maxPriceMinor {
+			return domain.Quotation{}, nil, errPriceTooLarge
 		}
 		subtotalMinor = in.ServiceChargeMinor + in.PartsChargeMinor
 		if subtotalMinor <= 0 {
-			return domain.Quotation{}, fmt.Errorf("%w: quotation must include line_items or positive charges", domain.ErrInvalidQuotation)
+			return domain.Quotation{}, nil, fmt.Errorf("%w: quotation must include line_items or positive charges", domain.ErrInvalidQuotation)
 		}
 	}
 
 	if in.DiscountMinor < 0 || in.TaxMinor < 0 {
-		return domain.Quotation{}, fmt.Errorf("%w: discount and tax must be >= 0", domain.ErrInvalidQuotation)
+		return domain.Quotation{}, nil, fmt.Errorf("%w: discount and tax must be >= 0", domain.ErrInvalidQuotation)
+	}
+	if in.DiscountMinor > 2*maxPriceMinor || in.TaxMinor > maxPriceMinor {
+		return domain.Quotation{}, nil, errPriceTooLarge
 	}
 	totalMinor := subtotalMinor + in.TaxMinor - in.DiscountMinor
 	if totalMinor < 0 {
-		return domain.Quotation{}, fmt.Errorf("%w: total amount cannot be negative", domain.ErrInvalidQuotation)
+		return domain.Quotation{}, nil, fmt.Errorf("%w: total amount cannot be negative", domain.ErrInvalidQuotation)
+	}
+	// Free work can be agreed with staff, but a customer is never asked to approve a price of zero.
+	if totalMinor == 0 && !in.PreAgreed {
+		return domain.Quotation{}, nil, fmt.Errorf("%w: total amount must be more than zero", domain.ErrInvalidQuotation)
 	}
 
 	now := s.now().UTC()
@@ -350,11 +414,11 @@ func (s *Service) CreateQuotation(ctx context.Context, organizationID, workOrder
 	// Validate work order state transition before superseding existing quotations.
 	if in.PreAgreed {
 		if updated.Status != domain.StatusReceived && updated.Status != domain.StatusUnderInspection {
-			return domain.Quotation{}, fmt.Errorf("%w: pre-agreed quotation only allowed from RECEIVED or UNDER_INSPECTION (current: %q)", domain.ErrInvalidTransition, updated.Status)
+			return domain.Quotation{}, nil, fmt.Errorf("%w: pre-agreed quotation only allowed from RECEIVED or UNDER_INSPECTION (current: %q)", domain.ErrInvalidTransition, updated.Status)
 		}
 		histID, err := newUUIDv4()
 		if err != nil {
-			return domain.Quotation{}, err
+			return domain.Quotation{}, nil, err
 		}
 		prev := updated.Status
 		updated.Status = domain.StatusApprovedWaitingForService
@@ -378,7 +442,7 @@ func (s *Service) CreateQuotation(ctx context.Context, organizationID, workOrder
 			// Advance RECEIVED -> UNDER_INSPECTION -> AWAITING_CUSTOMER_APPROVAL cleanly.
 			histID, err := newUUIDv4()
 			if err != nil {
-				return domain.Quotation{}, err
+				return domain.Quotation{}, nil, err
 			}
 			prev := updated.Status
 			updated.Status = domain.StatusUnderInspection
@@ -401,16 +465,16 @@ func (s *Service) CreateQuotation(ctx context.Context, organizationID, workOrder
 			domain.StatusServiceInProgress:
 			action = domain.ActionIssueRevisedQuotation
 		default:
-			return domain.Quotation{}, fmt.Errorf("%w: cannot issue quotation from status %q", domain.ErrInvalidTransition, updated.Status)
+			return domain.Quotation{}, nil, fmt.Errorf("%w: cannot issue quotation from status %q", domain.ErrInvalidTransition, updated.Status)
 		}
 
 		nextStatus, err := domain.NextStatus(updated.Status, action)
 		if err != nil {
-			return domain.Quotation{}, err
+			return domain.Quotation{}, nil, err
 		}
 		histID, err := newUUIDv4()
 		if err != nil {
-			return domain.Quotation{}, err
+			return domain.Quotation{}, nil, err
 		}
 		prev := updated.Status
 		updated.Status = nextStatus
@@ -429,12 +493,12 @@ func (s *Service) CreateQuotation(ctx context.Context, organizationID, workOrder
 
 	nextVersion, err := s.quotations.SupersedeOpenByWorkOrder(ctx, orgID, woID)
 	if err != nil {
-		return domain.Quotation{}, err
+		return domain.Quotation{}, nil, err
 	}
 
 	qID, err := newUUIDv4()
 	if err != nil {
-		return domain.Quotation{}, err
+		return domain.Quotation{}, nil, err
 	}
 
 	qStatus := domain.QuotationStatusSent
@@ -473,30 +537,32 @@ func (s *Service) CreateQuotation(ctx context.Context, organizationID, workOrder
 		CreatedAt:          now,
 	}
 	if err := q.Validate(); err != nil {
-		return domain.Quotation{}, err
+		return domain.Quotation{}, nil, err
 	}
 
 	if err := s.quotations.Create(ctx, orgID, q); err != nil {
-		return domain.Quotation{}, err
+		return domain.Quotation{}, nil, err
 	}
 
 	updated.Version = expectedVer + 1
 	updated.UpdatedAt = now
 	if err := s.workOrders.UpdateWithVersion(ctx, orgID, updated, expectedVer); err != nil {
-		return domain.Quotation{}, err
+		return domain.Quotation{}, nil, err
 	}
 	if idemKey != "" {
-		_ = s.quotations.SaveCreateIdempotency(ctx, orgID, woID, idemKey, q.ID)
+		if err := s.quotations.SaveCreateIdempotency(ctx, orgID, woID, idemKey, q.ID); err != nil {
+			return domain.Quotation{}, nil, err
+		}
 	}
 	if q.Status == domain.QuotationStatusSent && updated.Status == domain.StatusAwaitingCustomerApproval {
-		s.emit(ctx, orgID, WorkOrderEvent{
+		return q, &WorkOrderEvent{
 			Event: EventQuotationReady, WorkOrderID: updated.ID, ReferenceID: updated.ReferenceID,
 			CustomerID: updated.CustomerID, ItemName: updated.ItemName, ActorUserID: strings.TrimSpace(in.ActorUserID),
 			QuotationID: q.ID, QuotationVersion: q.Version, QuoteTotalMinor: q.TotalMinor, Currency: q.CurrencyCode,
-			WhatsAppMode: string(updated.WhatsAppMode),
-		})
+			WhatsAppMode: string(updated.WhatsAppMode), ExtraCharge: updated.AgreedAmountMinor > 0,
+		}, nil
 	}
-	return q, nil
+	return q, nil, nil
 }
 
 // reconcilePaymentStatus compares money already received with a newly agreed price.
@@ -534,17 +600,6 @@ func (s *Service) RecordQuotationResponse(ctx context.Context, organizationID, q
 		return domain.QuotationResponseRecord{}, fmt.Errorf("%w: unsupported decision_source %q", domain.ErrInvalidQuotation, source)
 	}
 
-	idemKey := strings.TrimSpace(in.IdempotencyKey)
-	if idemKey != "" {
-		existing, err := s.quotations.GetResponseIdempotency(ctx, orgID, qID, idemKey)
-		if err != nil {
-			return domain.QuotationResponseRecord{}, err
-		}
-		if existing != nil {
-			return *existing, nil
-		}
-	}
-
 	q, err := s.quotations.GetByID(ctx, orgID, qID)
 	if err != nil {
 		return domain.QuotationResponseRecord{}, err
@@ -553,29 +608,101 @@ func (s *Service) RecordQuotationResponse(ctx context.Context, organizationID, q
 		return domain.QuotationResponseRecord{}, domain.ErrQuotationNotFound
 	}
 
+	var (
+		rec     domain.QuotationResponseRecord
+		alert   *pendingAlert
+		refused error
+	)
+	err = s.InOrderTx(ctx, orgID, q.WorkOrderID, func(ctx context.Context) error {
+		var err error
+		rec, alert, err = s.recordQuotationResponse(ctx, orgID, qID, decision, source, in)
+		if errors.Is(err, domain.ErrQuotationNotDecidable) {
+			// A refusal can still record something, such as a customer's change of mind.
+			refused = err
+			return nil
+		}
+		return err
+	})
+	if err != nil {
+		return domain.QuotationResponseRecord{}, err
+	}
+	if alert != nil {
+		s.alertStaff(ctx, orgID, alert.kind, alert.order, alert.amountMinor, alert.currency)
+	}
+	if refused != nil {
+		return domain.QuotationResponseRecord{}, refused
+	}
+	return rec, nil
+}
+
+// pendingAlert is sent to staff once the change it reports is saved.
+type pendingAlert struct {
+	kind        StaffAlertKind
+	order       domain.WorkOrder
+	amountMinor int64
+	currency    string
+}
+
+func (s *Service) recordQuotationResponse(ctx context.Context, orgID, qID string, decision domain.QuotationDecision, source domain.DecisionSource, in RecordQuotationResponseInput) (domain.QuotationResponseRecord, *pendingAlert, error) {
+	idemKey := strings.TrimSpace(in.IdempotencyKey)
+	if idemKey != "" {
+		existing, err := s.quotations.GetResponseIdempotency(ctx, orgID, qID, idemKey)
+		if err != nil {
+			return domain.QuotationResponseRecord{}, nil, err
+		}
+		if existing != nil {
+			return *existing, nil, nil
+		}
+	}
+
+	q, err := s.quotations.GetByID(ctx, orgID, qID)
+	if err != nil {
+		return domain.QuotationResponseRecord{}, nil, err
+	}
+	if q == nil {
+		return domain.QuotationResponseRecord{}, nil, domain.ErrQuotationNotFound
+	}
+
 	now := s.now().UTC()
 	if in.ExpectedVersion > 0 && q.Version != in.ExpectedVersion {
-		return domain.QuotationResponseRecord{}, fmt.Errorf("%w: expected quotation version %d, got %d", domain.ErrQuotationNotDecidable, in.ExpectedVersion, q.Version)
+		return domain.QuotationResponseRecord{}, nil, fmt.Errorf("%w: expected quotation version %d, got %d", domain.ErrQuotationNotDecidable, in.ExpectedVersion, q.Version)
+	}
+	if !q.CanDecide(now) && q.Status != domain.QuotationStatusApproved && fromCustomer(in.ActorType) {
+		// The customer answered an older message. Staff may have sent the same price again while it
+		// was on its way, and then the answer counts for the newest one.
+		newest, err := s.newestQuotation(ctx, orgID, q.WorkOrderID)
+		if err != nil {
+			return domain.QuotationResponseRecord{}, nil, err
+		}
+		if newest != nil && newest.ID != q.ID {
+			if q.SameOffer(*newest) {
+				q = newest
+			} else if newest.CanDecide(now) {
+				return domain.QuotationResponseRecord{}, nil, &PriceChangedError{TotalMinor: newest.TotalMinor, Currency: newest.CurrencyCode}
+			}
+		}
 	}
 	if !q.CanDecide(now) {
 		if q.Status == domain.QuotationStatusSent && q.ExpiresAt != nil && now.After(*q.ExpiresAt) {
 			q.Status = domain.QuotationStatusExpired
-			_ = s.quotations.Update(ctx, orgID, *q)
-		}
-		if fromCustomer(in.ActorType) {
-			if err := s.lateAnswer(ctx, orgID, *q, decision, idemKey); err != nil {
-				return domain.QuotationResponseRecord{}, err
+			if err := s.quotations.Update(ctx, orgID, *q); err != nil {
+				return domain.QuotationResponseRecord{}, nil, err
 			}
 		}
-		return domain.QuotationResponseRecord{}, fmt.Errorf("%w: quotation status is %q", domain.ErrQuotationNotDecidable, q.Status)
+		if fromCustomer(in.ActorType) {
+			if alert, err := s.lateAnswer(ctx, orgID, *q, decision, idemKey); err != nil {
+				return domain.QuotationResponseRecord{}, alert, err
+			}
+		}
+		return domain.QuotationResponseRecord{}, nil, fmt.Errorf("%w: quotation status is %q", domain.ErrQuotationNotDecidable, q.Status)
 	}
 
 	wo, err := s.workOrders.GetByID(ctx, orgID, q.WorkOrderID)
 	if err != nil {
-		return domain.QuotationResponseRecord{}, err
+		return domain.QuotationResponseRecord{}, nil, err
 	}
 	if wo == nil {
-		return domain.QuotationResponseRecord{}, domain.ErrWorkOrderNotFound
+		return domain.QuotationResponseRecord{}, nil, domain.ErrWorkOrderNotFound
 	}
 
 	var action domain.Action
@@ -590,16 +717,16 @@ func (s *Service) RecordQuotationResponse(ctx context.Context, organizationID, q
 
 	nextStatus, err := domain.NextStatus(wo.Status, action)
 	if err != nil {
-		return domain.QuotationResponseRecord{}, err
+		return domain.QuotationResponseRecord{}, nil, err
 	}
 
 	histID, err := newUUIDv4()
 	if err != nil {
-		return domain.QuotationResponseRecord{}, err
+		return domain.QuotationResponseRecord{}, nil, err
 	}
 	recID, err := newUUIDv4()
 	if err != nil {
-		return domain.QuotationResponseRecord{}, err
+		return domain.QuotationResponseRecord{}, nil, err
 	}
 
 	actorType := in.ActorType
@@ -648,10 +775,10 @@ func (s *Service) RecordQuotationResponse(ctx context.Context, organizationID, q
 	updatedQ.DecisionNotes = strings.TrimSpace(in.Notes)
 
 	if err := s.workOrders.UpdateWithVersion(ctx, orgID, updatedWO, expectedVer); err != nil {
-		return domain.QuotationResponseRecord{}, err
+		return domain.QuotationResponseRecord{}, nil, err
 	}
 	if err := s.quotations.Update(ctx, orgID, updatedQ); err != nil {
-		return domain.QuotationResponseRecord{}, err
+		return domain.QuotationResponseRecord{}, nil, err
 	}
 
 	rec := domain.QuotationResponseRecord{
@@ -667,16 +794,45 @@ func (s *Service) RecordQuotationResponse(ctx context.Context, organizationID, q
 		RespondedAt:    now,
 	}
 	if idemKey != "" {
-		_ = s.quotations.SaveResponseIdempotency(ctx, orgID, qID, idemKey, rec)
+		if err := s.quotations.SaveResponseIdempotency(ctx, orgID, qID, idemKey, rec); err != nil {
+			return domain.QuotationResponseRecord{}, nil, err
+		}
 	}
 	if fromCustomer(actorType) {
 		kind := StaffAlertPriceApproved
 		if decision == domain.QuotationDecisionRejected {
 			kind = StaffAlertPriceDeclined
 		}
-		s.alertStaff(ctx, orgID, kind, updatedWO, q.TotalMinor, q.CurrencyCode)
+		return rec, &pendingAlert{kind, updatedWO, q.TotalMinor, q.CurrencyCode}, nil
 	}
-	return rec, nil
+	return rec, nil, nil
+}
+
+// PriceChangedError rejects an answer to an older price because a different one is waiting.
+// It unwraps to domain.ErrQuotationNotDecidable.
+type PriceChangedError struct {
+	TotalMinor int64
+	Currency   string
+}
+
+func (e *PriceChangedError) Error() string {
+	return fmt.Sprintf("%s: a different price was sent later", domain.ErrQuotationNotDecidable)
+}
+
+func (e *PriceChangedError) Unwrap() error { return domain.ErrQuotationNotDecidable }
+
+func (s *Service) newestQuotation(ctx context.Context, orgID, workOrderID string) (*domain.Quotation, error) {
+	all, err := s.quotations.ListByWorkOrder(ctx, orgID, workOrderID)
+	if err != nil {
+		return nil, err
+	}
+	var newest *domain.Quotation
+	for i := range all {
+		if newest == nil || all[i].Version > newest.Version {
+			newest = &all[i]
+		}
+	}
+	return newest, nil
 }
 
 // GetQuotationByID retrieves a quotation strictly scoped to organizationID.
@@ -700,47 +856,64 @@ func (s *Service) RecordHandover(ctx context.Context, organizationID, workOrderI
 		return domain.Handover{}, err
 	}
 
+	var h domain.Handover
+	var done *domain.WorkOrder
+	err := s.InOrderTx(ctx, orgID, woID, func(ctx context.Context) error {
+		var err error
+		h, done, err = s.recordHandover(ctx, orgID, woID, in)
+		return err
+	})
+	if err != nil {
+		return domain.Handover{}, err
+	}
+	if done != nil {
+		s.emitStatusChange(ctx, orgID, "", *done, h.HandedOverBy)
+	}
+	return h, nil
+}
+
+func (s *Service) recordHandover(ctx context.Context, orgID, woID string, in RecordHandoverInput) (domain.Handover, *domain.WorkOrder, error) {
 	idemKey := strings.TrimSpace(in.IdempotencyKey)
 	if idemKey != "" {
 		existing, err := s.handovers.GetIdempotency(ctx, orgID, woID, idemKey)
 		if err != nil {
-			return domain.Handover{}, err
+			return domain.Handover{}, nil, err
 		}
 		if existing != nil {
-			return *existing, nil
+			return *existing, nil, nil
 		}
 	}
 
 	wo, err := s.workOrders.GetByID(ctx, orgID, woID)
 	if err != nil {
-		return domain.Handover{}, err
+		return domain.Handover{}, nil, err
 	}
 	if wo == nil {
-		return domain.Handover{}, domain.ErrWorkOrderNotFound
+		return domain.Handover{}, nil, domain.ErrWorkOrderNotFound
 	}
 
 	if !in.HandoverType.Valid() {
-		return domain.Handover{}, fmt.Errorf("%w: unsupported handover_type %q", domain.ErrInvalidHandover, in.HandoverType)
+		return domain.Handover{}, nil, fmt.Errorf("%w: unsupported handover_type %q", domain.ErrInvalidHandover, in.HandoverType)
 	}
 	if in.HandoverType.IsDelivery() && wo.Status != domain.StatusReadyForCollection {
-		return domain.Handover{}, fmt.Errorf("%w: delivery handover requires READY_FOR_COLLECTION status (current: %q)", domain.ErrInvalidTransition, wo.Status)
+		return domain.Handover{}, nil, fmt.Errorf("%w: delivery handover requires READY_FOR_COLLECTION status (current: %q)", domain.ErrInvalidTransition, wo.Status)
 	}
 	if in.HandoverType.IsReturn() && wo.Status != domain.StatusReturnPending {
-		return domain.Handover{}, fmt.Errorf("%w: return handover requires RETURN_PENDING status (current: %q)", domain.ErrInvalidTransition, wo.Status)
+		return domain.Handover{}, nil, fmt.Errorf("%w: return handover requires RETURN_PENDING status (current: %q)", domain.ErrInvalidTransition, wo.Status)
 	}
 
 	nextStatus, err := domain.NextStatus(wo.Status, domain.ActionConfirmHandover)
 	if err != nil {
-		return domain.Handover{}, err
+		return domain.Handover{}, nil, err
 	}
 
 	hID, err := newUUIDv4()
 	if err != nil {
-		return domain.Handover{}, err
+		return domain.Handover{}, nil, err
 	}
 	histID, err := newUUIDv4()
 	if err != nil {
-		return domain.Handover{}, err
+		return domain.Handover{}, nil, err
 	}
 
 	now := s.now().UTC()
@@ -759,11 +932,11 @@ func (s *Service) RecordHandover(ctx context.Context, organizationID, workOrderI
 		HandedOverAt:         now,
 	}
 	if err := h.Validate(); err != nil {
-		return domain.Handover{}, err
+		return domain.Handover{}, nil, err
 	}
 
 	if err := s.handovers.Create(ctx, orgID, h); err != nil {
-		return domain.Handover{}, err
+		return domain.Handover{}, nil, err
 	}
 
 	prevStatus := wo.Status
@@ -785,13 +958,14 @@ func (s *Service) RecordHandover(ctx context.Context, organizationID, workOrderI
 	})
 
 	if err := s.workOrders.UpdateWithVersion(ctx, orgID, updated, expectedVer); err != nil {
-		return domain.Handover{}, err
+		return domain.Handover{}, nil, err
 	}
 	if idemKey != "" {
-		_ = s.handovers.SaveIdempotency(ctx, orgID, woID, idemKey, h)
+		if err := s.handovers.SaveIdempotency(ctx, orgID, woID, idemKey, h); err != nil {
+			return domain.Handover{}, nil, err
+		}
 	}
-	s.emitStatusChange(ctx, orgID, prevStatus, updated, h.HandedOverBy)
-	return h, nil
+	return h, &updated, nil
 }
 
 // UpdatePaymentTotals updates a work order's paid amount and payment status independently of operational status.

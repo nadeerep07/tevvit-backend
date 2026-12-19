@@ -50,6 +50,18 @@ RETURNING answer_key`, key, now.UTC(), now.Add(-window).UTC()).Scan(&claimed)
 	return true, tx.Commit(ctx)
 }
 
+// HasReply reports whether an answer is recorded under key.
+func (r *WhatsAppAnswersRepo) HasReply(ctx context.Context, key string) (bool, error) {
+	tx, err := r.starter.BeginTx(ctx)
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	var found bool
+	err = tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM platform.whatsapp_answers WHERE answer_key = $1)`, strings.TrimSpace(key)).Scan(&found)
+	return found, err
+}
+
 // ShopForCustomer returns the shop that most recently messaged this number (last 90 days).
 func (r *WhatsAppAnswersRepo) ShopForCustomer(ctx context.Context, senderDigits string) (whatsapp.ShopContact, error) {
 	digits := digitsOf(senderDigits)

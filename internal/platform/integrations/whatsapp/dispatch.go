@@ -14,6 +14,7 @@ const (
 	ParamWorkOrderID   = "work_order_id"
 	ParamItemName      = "item_name"
 	ParamTrackingToken = "tracking_token"
+	ParamPriceKind     = "price_kind"
 )
 
 var trackingTokenRe = regexp.MustCompile(`/t/([A-Za-z0-9_-]{6,128})`)
@@ -39,7 +40,11 @@ func TemplateSendFor(req integrations.NotificationRequest) (send TemplateSend, o
 	if !ValidTemplateStyle(string(style)) {
 		return TemplateSend{}, true, fmt.Errorf("unknown template style %q", style)
 	}
-	kind, known := TemplateKindForEvent(string(req.Event), req.QuotationVersion)
+	extra := req.QuotationVersion > 1 // messages queued by older versions do not say
+	if v := p[ParamPriceKind]; v != "" {
+		extra = v == "extra"
+	}
+	kind, known := TemplateKindForEvent(string(req.Event), extra)
 	if !known {
 		return TemplateSend{}, true, fmt.Errorf("no template for event %q", req.Event)
 	}

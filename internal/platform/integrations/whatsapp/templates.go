@@ -195,14 +195,14 @@ func LookupTemplate(kind TemplateKind, style TemplateStyle) (MessageTemplate, bo
 	return MessageTemplate{}, false
 }
 
-// TemplateKindForEvent maps a customer message event to a template kind. A quotation with
-// version 2 or later is an extra charge.
-func TemplateKindForEvent(event string, quotationVersion int) (TemplateKind, bool) {
+// TemplateKindForEvent maps a customer message event to a template kind. extraCharge is
+// true when the customer had already agreed to a price.
+func TemplateKindForEvent(event string, extraCharge bool) (TemplateKind, bool) {
 	switch event {
 	case "WORK_ORDER_RECEIVED":
 		return KindReceived, true
 	case "QUOTATION_READY":
-		if quotationVersion > 1 {
+		if extraCharge {
 			return KindExtraCharge, true
 		}
 		return KindQuote, true
@@ -401,8 +401,8 @@ func TemplateNames() []string {
 
 // RenderForEvent fills the approved wording for a customer message event and style, for the
 // shop's record and previews. ok is false for unknown events or styles.
-func RenderForEvent(event string, quotationVersion int, style string, vars map[string]string) (string, bool) {
-	kind, ok := TemplateKindForEvent(event, quotationVersion)
+func RenderForEvent(event string, extraCharge bool, style string, vars map[string]string) (string, bool) {
+	kind, ok := TemplateKindForEvent(event, extraCharge)
 	if !ok {
 		return "", false
 	}

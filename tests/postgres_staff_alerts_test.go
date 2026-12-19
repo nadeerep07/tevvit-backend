@@ -212,7 +212,7 @@ func TestPGStaffAlerts_LateAnswersAndPush(t *testing.T) {
 	if len(open(shop)) != 0 {
 		t.Fatal("the alert must go once a new price is sent")
 	}
-	if got := tap(digits2, "quote_approve", q2, "Approve"); !strings.Contains(got, "no longer valid") || len(open(shop)) != 0 {
+	if got := tap(digits2, "quote_approve", q2, "Approve"); !strings.Contains(got, "newer price: AED 250.00") || len(open(shop)) != 0 {
 		t.Fatalf("old price answer = %q", got)
 	}
 
@@ -242,6 +242,58 @@ func TestPGStaffAlerts_LateAnswersAndPush(t *testing.T) {
 	push.expect(t, "after turning off", mine, 7)
 	push.expect(t, "the other shop", theirs, 0)
 	push.expect(t, "dead device stays deleted", old, 1)
+
+	// Staff send the same price again while the first message is still on its way: the customer's
+	// answer to the older message counts.
+	const same = `{"line_items":[{"description":"Service","quantity":1,"unit_price":{"amount_minor":30000,"currency":"AED"}}]}`
+	texts := func(id string) string {
+		return string(shop.want(http.StatusOK, http.MethodGet, "/api/v1/organization/messages?work_order_id="+id, ""))
+	}
+	id3, q3, digits3 := newOrder(6)
+	shop.want(http.StatusCreated, http.MethodPost, "/api/v1/work-orders/"+id3+"/quotations", same)
+	if raw := texts(id3); strings.Count(raw, "The total is AED 300.00") != 2 || strings.Contains(raw, "extra work") {
+		t.Fatalf("a price nobody agreed to yet is not an extra charge: %s", raw)
+	}
+	if got := tap(digits3, "quote_approve", q3, "Approve"); !strings.Contains(got, "Thank you") {
+		t.Fatalf("approving the same price on an older message = %q", got)
+	}
+	if d := shop.detail(id3); d.Agreed.Minor != 30000 || d.Quotations[1].Status != "APPROVED" {
+		t.Fatalf("after approval: %+v", d)
+	}
+	if got := tap(digits3, "quote_approve", q3, "Approve"); !strings.Contains(got, "already approved") {
+		t.Fatalf("approving twice = %q", got)
+	}
+	shop.want(http.StatusCreated, http.MethodPost, "/api/v1/work-orders/"+id3+"/quotations", `{"line_items":[`+aedLine("Service", 30000)+`,`+aedLine("Battery", 5000)+`]}`)
+	if raw := texts(id3); !strings.Contains(raw, "xtra work") || !strings.Contains(raw, "AED 350.00") {
+		t.Fatalf("a higher price after an agreement is an extra charge: %s", raw)
+	}
+	// Agreeing to 300 is never taken as agreeing to 350.
+	if got := tap(digits3, "quote_approve", q3, "Approve"); !strings.Contains(got, "newer price: AED 350.00") {
+		t.Fatalf("old price after an extra = %q", got)
+	}
+	if d := shop.detail(id3); d.Agreed.Minor != 30000 {
+		t.Fatalf("agreed = %d", d.Agreed.Minor)
+	}
+	shop.want(http.StatusBadRequest, http.MethodPost, "/api/v1/work-orders/"+id3+"/quotations", `{"line_items":[`+aedLine("Service", 2000)+`],"discount_amount":{"amount_minor":2000,"currency":"AED"}}`)
+
+	// Delivery reports for our own automatic answers are accepted, so Meta does not repeat them.
+	report := func(messageID string) int {
+		body := fmt.Sprintf(`{"object":"whatsapp_business_account","entry":[{"changes":[{"field":"messages","value":{"metadata":{"phone_number_id":%q},"statuses":[{"id":%q,"status":"delivered","timestamp":"%d","recipient_id":%q}]}}]}]}`, phoneID, messageID, time.Now().Unix(), digits3)
+		req, _ := http.NewRequest(http.MethodPost, env.server.URL+"/api/v1/webhooks/whatsapp", strings.NewReader(body))
+		req.Header.Set("X-Hub-Signature-256", whatsapp.ComputeSignature256([]byte(body), secret))
+		resp, err := env.client.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		return resp.StatusCode
+	}
+	if got := report(fmt.Sprintf("wamid.out.%d", len(meta.sent))); got != http.StatusOK {
+		t.Fatalf("report for an own answer = %d", got)
+	}
+	if got := report("wamid.unknown." + run); got != http.StatusServiceUnavailable {
+		t.Fatalf("report for a message that may still be saving = %d", got)
+	}
 
 	// A password change or reset ends the sign-ins, so it must end the alerts too.
 	var userID string

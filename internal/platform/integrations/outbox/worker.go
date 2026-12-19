@@ -286,13 +286,27 @@ func (w *Worker) ProcessPending(ctx context.Context) (ProcessSummary, error) {
 	}
 
 	summary := ProcessSummary{Claimed: len(jobs)}
-	for _, job := range jobs {
+	for i, job := range jobs {
 		if ctx.Err() != nil {
+			w.release(context.WithoutCancel(ctx), jobs[i:])
 			return summary, ctx.Err()
 		}
-		w.processJob(ctx, job, &summary)
+		// A stop request does not interrupt a message that is being sent: its result must be saved,
+		// or the customer would get it twice.
+		w.processJob(context.WithoutCancel(ctx), job, &summary)
 	}
 	return summary, nil
+}
+
+// release gives claimed jobs back when the worker stops before sending them.
+func (w *Worker) release(ctx context.Context, jobs []OutboxJob) {
+	for _, job := range jobs {
+		job.Status = StatusPending
+		job.UpdatedAt = w.cfg.Now().UTC()
+		if err := w.store.Update(ctx, job); err != nil {
+			w.cfg.Logger.Error("failed to release outbox job", "job_id", job.ID, "error", err)
+		}
+	}
 }
 
 func (w *Worker) processJob(ctx context.Context, job OutboxJob, summary *ProcessSummary) {

@@ -50,7 +50,9 @@ var (
 	ErrWorkOrderNotFound     = errors.New("work order not found")
 	ErrMissingIdempotencyKey = errors.New("idempotency key is required for recording payments")
 	ErrCurrencyMismatch      = errors.New("payment currency does not match work order currency")
-	ErrSubscriptionReadOnly  = errors.New("organization subscription does not permit write operations")
+	// ErrIdempotencyKeyReused means the key already belongs to a payment with other details.
+	ErrIdempotencyKeyReused = errors.New("a different payment was already recorded with this key")
+	ErrSubscriptionReadOnly = errors.New("organization subscription does not permit write operations")
 )
 
 // Payment represents an immutable, idempotent customer payment record in integer minor units.

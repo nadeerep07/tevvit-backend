@@ -2242,7 +2242,10 @@ paths:
           schema: { type: string }
       responses:
         '200':
-          description: Public tracking snapshot
+          description: >-
+            Public tracking snapshot. `active_quotation` holds the total, the shop's note (`notes`) and the price
+            parts (`lines`, `discount_amount`, `tax_amount`), which add up to the total or are left out.
+            Inspection findings, notes and estimates are never included.
         '404':
           $ref: '#/components/responses/Error'
         '429':
@@ -4115,6 +4118,7 @@ components:
         estimated_amount:
           $ref: '#/components/schemas/Money'
         notes: { type: string, maxLength: 1000 }
+        assigned_technician_id: { type: string, format: uuid }
 
     WorkOrderInspection:
       type: object
@@ -4180,7 +4184,9 @@ components:
           $ref: '#/components/schemas/Money'
         expires_at: { type: string, format: date-time }
         notes: { type: string, maxLength: 1000 }
-        send_whatsapp: { type: boolean, default: false }
+        send_whatsapp: { type: boolean, default: false, description: "Has no effect; the shop's message settings decide. Use skip_customer_message to send nothing." }
+        skip_customer_message: { type: boolean, default: false, description: Save the price without creating a WhatsApp message for the customer. }
+        expected_version: { type: integer, minimum: 1, description: Version of the work order the price was prepared for. 409 VERSION_CONFLICT if the order changed since. }
 
     Quotation:
       type: object

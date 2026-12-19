@@ -50,15 +50,25 @@ type publicMilestoneDTO struct {
 	OccurredAt string `json:"occurred_at"`
 }
 
+type publicPriceLineDTO struct {
+	Description string   `json:"description"`
+	Quantity    int      `json:"quantity"`
+	Total       moneyDTO `json:"total"`
+}
+
 type publicQuotationDTO struct {
-	ID            string   `json:"id"`
-	Version       int      `json:"version"`
-	Status        string   `json:"status"`
-	TotalAmount   moneyDTO `json:"total_amount"`
-	Diagnosis     *string  `json:"diagnosis,omitempty"`
-	ExpiresAt     *string  `json:"expires_at,omitempty"`
-	ApprovalNonce string   `json:"approval_nonce"`
-	CanDecide     bool     `json:"can_decide"`
+	ID             string               `json:"id"`
+	Version        int                  `json:"version"`
+	Status         string               `json:"status"`
+	TotalAmount    moneyDTO             `json:"total_amount"`
+	Diagnosis      *string              `json:"diagnosis,omitempty"`
+	Notes          *string              `json:"notes,omitempty"`
+	Lines          []publicPriceLineDTO `json:"lines"`
+	DiscountAmount *moneyDTO            `json:"discount_amount,omitempty"`
+	TaxAmount      *moneyDTO            `json:"tax_amount,omitempty"`
+	ExpiresAt      *string              `json:"expires_at,omitempty"`
+	ApprovalNonce  string               `json:"approval_nonce"`
+	CanDecide      bool                 `json:"can_decide"`
 }
 
 type publicPaymentSummaryDTO struct {
@@ -181,9 +191,20 @@ func (h Handler) GetPublicTracking(w http.ResponseWriter, r *http.Request) {
 			Status:        aq.Status,
 			TotalAmount:   moneyDTO{AmountMinor: aq.TotalMinor, Currency: aq.CurrencyCode},
 			Diagnosis:     nullableString(aq.Diagnosis),
+			Notes:         nullableString(aq.Notes),
+			Lines:         []publicPriceLineDTO{},
 			ExpiresAt:     exp,
 			ApprovalNonce: aq.ApprovalNonce,
 			CanDecide:     aq.CanDecide,
+		}
+		for _, l := range aq.Lines {
+			activeQ.Lines = append(activeQ.Lines, publicPriceLineDTO{Description: l.Description, Quantity: l.Quantity, Total: moneyDTO{AmountMinor: l.TotalMinor, Currency: aq.CurrencyCode}})
+		}
+		if len(aq.Lines) > 0 && aq.DiscountMinor > 0 {
+			activeQ.DiscountAmount = &moneyDTO{AmountMinor: aq.DiscountMinor, Currency: aq.CurrencyCode}
+		}
+		if len(aq.Lines) > 0 && aq.TaxMinor > 0 {
+			activeQ.TaxAmount = &moneyDTO{AmountMinor: aq.TaxMinor, Currency: aq.CurrencyCode}
 		}
 	}
 

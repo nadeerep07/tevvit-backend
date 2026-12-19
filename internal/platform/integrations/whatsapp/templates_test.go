@@ -37,27 +37,27 @@ func TestTemplateCatalogueFollowsMetaRules(t *testing.T) {
 func TestTemplateKindForEvent(t *testing.T) {
 	cases := map[string]TemplateKind{"WORK_ORDER_RECEIVED": KindReceived, "READY_FOR_COLLECTION": KindReady, "DELIVERED": KindHandedOver}
 	for ev, want := range cases {
-		if got, _ := TemplateKindForEvent(ev, 0); got != want {
+		if got, _ := TemplateKindForEvent(ev, false); got != want {
 			t.Fatalf("%s = %s", ev, got)
 		}
 	}
-	if got, _ := TemplateKindForEvent("QUOTATION_READY", 1); got != KindQuote {
+	if got, _ := TemplateKindForEvent("QUOTATION_READY", false); got != KindQuote {
 		t.Fatalf("first quotation = %s", got)
 	}
-	if got, _ := TemplateKindForEvent("QUOTATION_READY", 2); got != KindExtraCharge {
-		t.Fatalf("revised quotation = %s, want extra charge", got)
+	if got, _ := TemplateKindForEvent("QUOTATION_READY", true); got != KindExtraCharge {
+		t.Fatalf("after an agreed price = %s, want extra charge", got)
 	}
-	if _, ok := TemplateKindForEvent("SOMETHING", 0); ok {
+	if _, ok := TemplateKindForEvent("SOMETHING", false); ok {
 		t.Fatal("unknown event matched")
 	}
 }
 
 func TestRenderFillsValuesAndFallbacks(t *testing.T) {
-	got, ok := RenderForEvent("READY_FOR_COLLECTION", 0, "en", map[string]string{VarFirstName: "Omar", VarItem: "Galaxy S24", VarRef: "R-7", VarShop: "Fix It"})
+	got, ok := RenderForEvent("READY_FOR_COLLECTION", false, "en", map[string]string{VarFirstName: "Omar", VarItem: "Galaxy S24", VarRef: "R-7", VarShop: "Fix It"})
 	if !ok || got != "Hello Omar, good news: your Galaxy S24 (job R-7) is ready for collection at Fix It. See you soon." {
 		t.Fatalf("render = %q", got)
 	}
-	got, _ = RenderForEvent("READY_FOR_COLLECTION", 0, "en", map[string]string{VarItem: "Galaxy\n  S24"})
+	got, _ = RenderForEvent("READY_FOR_COLLECTION", false, "en", map[string]string{VarItem: "Galaxy\n  S24"})
 	if !strings.HasPrefix(got, "Hello there, good news: your Galaxy S24 (job -)") {
 		t.Fatalf("fallbacks = %q", got)
 	}
@@ -177,6 +177,11 @@ func (f *fakeDirectory) ClaimReply(_ context.Context, key string, now time.Time,
 	}
 	f.claimed[key] = now
 	return true, nil
+}
+
+func (f *fakeDirectory) HasReply(_ context.Context, key string) (bool, error) {
+	_, ok := f.claimed[key]
+	return ok, nil
 }
 
 func (f *fakeDirectory) ShopForCustomer(context.Context, string) (ShopContact, error) {

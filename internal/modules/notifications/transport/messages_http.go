@@ -19,7 +19,7 @@ func writeMessageError(w http.ResponseWriter, r *http.Request, err error) {
 	case errors.Is(err, domain.ErrMessageNotFound):
 		writeError(w, r, http.StatusNotFound, "MESSAGE_NOT_FOUND", "Message not found.")
 	case errors.Is(err, domain.ErrMessageNotAwaitingReview):
-		writeError(w, r, http.StatusConflict, "MESSAGE_ALREADY_HANDLED", "This message was already sent or skipped.")
+		writeError(w, r, http.StatusConflict, "MESSAGE_ALREADY_HANDLED", "This message was already sent or skipped, or the order has changed since. Refresh to see the latest.")
 	case errors.Is(err, domain.ErrMessagesUnavailable):
 		writeError(w, r, http.StatusServiceUnavailable, "MESSAGES_UNAVAILABLE", "Customer messages are not available.")
 	default:

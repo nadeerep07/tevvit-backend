@@ -38,15 +38,19 @@ type WorkOrderSnapshot struct {
 
 // QuotationSnapshot represents the currently relevant quotation for a tracked work order.
 type QuotationSnapshot struct {
-	ID           string
-	WorkOrderID  string
-	Version      int
-	Status       string
-	TotalMinor   int64
-	CurrencyCode string
-	Diagnosis    string
-	ExpiresAt    *time.Time
-	CanDecide    bool
+	ID            string
+	WorkOrderID   string
+	Version       int
+	Status        string
+	TotalMinor    int64
+	CurrencyCode  string
+	Diagnosis     string
+	Notes         string
+	Lines         []domain.PriceLine
+	DiscountMinor int64
+	TaxMinor      int64
+	ExpiresAt     *time.Time
+	CanDecide     bool
 }
 
 // WorkOrderReader reads tenant-scoped work order projections without coupling to workorders' repository.
@@ -301,6 +305,10 @@ func (s *Service) GetPublicTrackingView(ctx context.Context, rawToken string) (d
 			TotalMinor:    aq.TotalMinor,
 			CurrencyCode:  aq.CurrencyCode,
 			Diagnosis:     aq.Diagnosis,
+			Notes:         aq.Notes,
+			Lines:         aq.Lines,
+			DiscountMinor: aq.DiscountMinor,
+			TaxMinor:      aq.TaxMinor,
 			ExpiresAt:     aq.ExpiresAt,
 			ApprovalNonce: domain.ComputeApprovalNonce(tok.TokenHash, aq.ID, aq.Version),
 			CanDecide:     aq.CanDecide,

@@ -65,6 +65,9 @@ func withTenantTx(
 	if schemaLookup == nil {
 		return errors.New("tenant schema lookup must not be nil")
 	}
+	if tx, ok := joinedTx(ctx, orgID); ok {
+		return fn(ctx, tx)
+	}
 	schema, err := schemaLookup(ctx, orgID)
 	if err != nil {
 		return fmt.Errorf("resolve tenant schema for organization %s: %w", orgID, err)
@@ -683,10 +686,6 @@ func scanServiceCategoryRow(row tenant.Row, organizationID string) (wodomain.Ser
 type WorkOrderRepo struct {
 	starter      tenant.TxStarter
 	schemaLookup schemaLookupFunc
-
-	mu           sync.RWMutex
-	createIdem   map[string]string
-	transactIdem map[string]wodomain.WorkOrder
 }
 
 // NewWorkOrderRepo constructs a PostgreSQL-backed tenant-scoped WorkOrderRepo.
@@ -694,8 +693,6 @@ func NewWorkOrderRepo(starter tenant.TxStarter, schemaLookup func(ctx context.Co
 	return &WorkOrderRepo{
 		starter:      starter,
 		schemaLookup: schemaLookup,
-		createIdem:   make(map[string]string),
-		transactIdem: make(map[string]wodomain.WorkOrder),
 	}
 }
 
@@ -1010,38 +1007,28 @@ func (r *WorkOrderRepo) List(ctx context.Context, organizationID string, filter 
 }
 
 func (r *WorkOrderRepo) GetCreateIdempotency(ctx context.Context, organizationID, key string) (*wodomain.WorkOrder, error) {
-	r.mu.RLock()
-	woID, ok := r.createIdem[organizationID+"|"+key]
-	r.mu.RUnlock()
-	if !ok {
-		return nil, nil
+	id, err := requestResult(ctx, r.starter, r.schemaLookup, organizationID, scopeCreateOrder, key, nil)
+	if err != nil || id == "" {
+		return nil, err
 	}
-	return r.GetByID(ctx, organizationID, woID)
+	return r.GetByID(ctx, organizationID, id)
 }
 
-func (r *WorkOrderRepo) SaveCreateIdempotency(_ context.Context, organizationID, key, workOrderID string) error {
-	r.mu.Lock()
-	r.createIdem[organizationID+"|"+key] = workOrderID
-	r.mu.Unlock()
-	return nil
+func (r *WorkOrderRepo) SaveCreateIdempotency(ctx context.Context, organizationID, key, workOrderID string) error {
+	return saveRequestResult(ctx, r.starter, r.schemaLookup, organizationID, scopeCreateOrder, key, workOrderID, nil)
 }
 
-func (r *WorkOrderRepo) GetTransitionIdempotency(_ context.Context, organizationID, workOrderID, key string) (*wodomain.WorkOrder, error) {
-	r.mu.RLock()
-	snap, ok := r.transactIdem[organizationID+"|"+workOrderID+"|"+key]
-	r.mu.RUnlock()
-	if !ok {
-		return nil, nil
+// GetTransitionIdempotency returns the order as it is now if this transition was already carried out.
+func (r *WorkOrderRepo) GetTransitionIdempotency(ctx context.Context, organizationID, workOrderID, key string) (*wodomain.WorkOrder, error) {
+	id, err := requestResult(ctx, r.starter, r.schemaLookup, organizationID, scopeTransition+workOrderID, key, nil)
+	if err != nil || id == "" {
+		return nil, err
 	}
-	cp := snap
-	return &cp, nil
+	return r.GetByID(ctx, organizationID, id)
 }
 
-func (r *WorkOrderRepo) SaveTransitionIdempotency(_ context.Context, organizationID, workOrderID, key string, snapshot wodomain.WorkOrder) error {
-	r.mu.Lock()
-	r.transactIdem[organizationID+"|"+workOrderID+"|"+key] = snapshot
-	r.mu.Unlock()
-	return nil
+func (r *WorkOrderRepo) SaveTransitionIdempotency(ctx context.Context, organizationID, workOrderID, key string, _ wodomain.WorkOrder) error {
+	return saveRequestResult(ctx, r.starter, r.schemaLookup, organizationID, scopeTransition+workOrderID, key, workOrderID, nil)
 }
 
 // saveHistory stores the order's status changes in the same transaction as the change itself.
@@ -1169,9 +1156,6 @@ func scanWorkOrderRow(row tenant.Row, organizationID string) (wodomain.WorkOrder
 type InspectionRepo struct {
 	starter      tenant.TxStarter
 	schemaLookup schemaLookupFunc
-
-	mu   sync.RWMutex
-	idem map[string]wodomain.Inspection
 }
 
 // NewInspectionRepo constructs a PostgreSQL-backed tenant-scoped InspectionRepo.
@@ -1179,7 +1163,6 @@ func NewInspectionRepo(starter tenant.TxStarter, schemaLookup func(ctx context.C
 	return &InspectionRepo{
 		starter:      starter,
 		schemaLookup: schemaLookup,
-		idem:         make(map[string]wodomain.Inspection),
 	}
 }
 
@@ -1274,22 +1257,25 @@ func (r *InspectionRepo) ListByWorkOrder(ctx context.Context, organizationID, wo
 	return items, nil
 }
 
-func (r *InspectionRepo) GetIdempotency(_ context.Context, organizationID, workOrderID, key string) (*wodomain.Inspection, error) {
-	r.mu.RLock()
-	ins, ok := r.idem[organizationID+"|"+workOrderID+"|"+key]
-	r.mu.RUnlock()
-	if !ok {
-		return nil, nil
+func (r *InspectionRepo) GetIdempotency(ctx context.Context, organizationID, workOrderID, key string) (*wodomain.Inspection, error) {
+	id, err := requestResult(ctx, r.starter, r.schemaLookup, organizationID, scopeInspection+workOrderID, key, nil)
+	if err != nil || id == "" {
+		return nil, err
 	}
-	cp := ins
-	return &cp, nil
+	all, err := r.ListByWorkOrder(ctx, organizationID, workOrderID)
+	if err != nil {
+		return nil, err
+	}
+	for i := range all {
+		if all[i].ID == id {
+			return &all[i], nil
+		}
+	}
+	return nil, nil
 }
 
-func (r *InspectionRepo) SaveIdempotency(_ context.Context, organizationID, workOrderID, key string, ins wodomain.Inspection) error {
-	r.mu.Lock()
-	r.idem[organizationID+"|"+workOrderID+"|"+key] = ins
-	r.mu.Unlock()
-	return nil
+func (r *InspectionRepo) SaveIdempotency(ctx context.Context, organizationID, workOrderID, key string, ins wodomain.Inspection) error {
+	return saveRequestResult(ctx, r.starter, r.schemaLookup, organizationID, scopeInspection+workOrderID, key, ins.ID, nil)
 }
 
 // ============================================================================
@@ -1300,10 +1286,6 @@ func (r *InspectionRepo) SaveIdempotency(_ context.Context, organizationID, work
 type QuotationRepo struct {
 	starter      tenant.TxStarter
 	schemaLookup schemaLookupFunc
-
-	mu           sync.RWMutex
-	createIdem   map[string]string
-	responseIdem map[string]wodomain.QuotationResponseRecord
 }
 
 // NewQuotationRepo constructs a PostgreSQL-backed tenant-scoped QuotationRepo.
@@ -1311,8 +1293,6 @@ func NewQuotationRepo(starter tenant.TxStarter, schemaLookup func(ctx context.Co
 	return &QuotationRepo{
 		starter:      starter,
 		schemaLookup: schemaLookup,
-		createIdem:   make(map[string]string),
-		responseIdem: make(map[string]wodomain.QuotationResponseRecord),
 	}
 }
 
@@ -1559,38 +1539,28 @@ func (r *QuotationRepo) SupersedeOpenByWorkOrder(ctx context.Context, organizati
 }
 
 func (r *QuotationRepo) GetCreateIdempotency(ctx context.Context, organizationID, workOrderID, key string) (*wodomain.Quotation, error) {
-	r.mu.RLock()
-	qID, ok := r.createIdem[organizationID+"|"+workOrderID+"|"+key]
-	r.mu.RUnlock()
-	if !ok {
-		return nil, nil
+	id, err := requestResult(ctx, r.starter, r.schemaLookup, organizationID, scopeQuotation+workOrderID, key, nil)
+	if err != nil || id == "" {
+		return nil, err
 	}
-	return r.GetByID(ctx, organizationID, qID)
+	return r.GetByID(ctx, organizationID, id)
 }
 
-func (r *QuotationRepo) SaveCreateIdempotency(_ context.Context, organizationID, workOrderID, key, quotationID string) error {
-	r.mu.Lock()
-	r.createIdem[organizationID+"|"+workOrderID+"|"+key] = quotationID
-	r.mu.Unlock()
-	return nil
+func (r *QuotationRepo) SaveCreateIdempotency(ctx context.Context, organizationID, workOrderID, key, quotationID string) error {
+	return saveRequestResult(ctx, r.starter, r.schemaLookup, organizationID, scopeQuotation+workOrderID, key, quotationID, nil)
 }
 
-func (r *QuotationRepo) GetResponseIdempotency(_ context.Context, organizationID, quotationID, key string) (*wodomain.QuotationResponseRecord, error) {
-	r.mu.RLock()
-	rec, ok := r.responseIdem[organizationID+"|"+quotationID+"|"+key]
-	r.mu.RUnlock()
-	if !ok {
-		return nil, nil
+func (r *QuotationRepo) GetResponseIdempotency(ctx context.Context, organizationID, quotationID, key string) (*wodomain.QuotationResponseRecord, error) {
+	var rec wodomain.QuotationResponseRecord
+	id, err := requestResult(ctx, r.starter, r.schemaLookup, organizationID, scopeQuoteResponse+quotationID, key, &rec)
+	if err != nil || id == "" {
+		return nil, err
 	}
-	cp := rec
-	return &cp, nil
+	return &rec, nil
 }
 
-func (r *QuotationRepo) SaveResponseIdempotency(_ context.Context, organizationID, quotationID, key string, rec wodomain.QuotationResponseRecord) error {
-	r.mu.Lock()
-	r.responseIdem[organizationID+"|"+quotationID+"|"+key] = rec
-	r.mu.Unlock()
-	return nil
+func (r *QuotationRepo) SaveResponseIdempotency(ctx context.Context, organizationID, quotationID, key string, rec wodomain.QuotationResponseRecord) error {
+	return saveRequestResult(ctx, r.starter, r.schemaLookup, organizationID, scopeQuoteResponse+quotationID, key, rec.ID, rec)
 }
 
 // quotationLine is how one line of a quotation is stored.
@@ -1697,9 +1667,6 @@ func scanQuotationRow(row tenant.Row, organizationID string) (wodomain.Quotation
 type HandoverRepo struct {
 	starter      tenant.TxStarter
 	schemaLookup schemaLookupFunc
-
-	mu   sync.RWMutex
-	idem map[string]wodomain.Handover
 }
 
 // NewHandoverRepo constructs a PostgreSQL-backed tenant-scoped HandoverRepo.
@@ -1707,7 +1674,6 @@ func NewHandoverRepo(starter tenant.TxStarter, schemaLookup func(ctx context.Con
 	return &HandoverRepo{
 		starter:      starter,
 		schemaLookup: schemaLookup,
-		idem:         make(map[string]wodomain.Handover),
 	}
 }
 
@@ -1794,22 +1760,16 @@ func (r *HandoverRepo) GetByWorkOrder(ctx context.Context, organizationID, workO
 	return out, nil
 }
 
-func (r *HandoverRepo) GetIdempotency(_ context.Context, organizationID, workOrderID, key string) (*wodomain.Handover, error) {
-	r.mu.RLock()
-	h, ok := r.idem[organizationID+"|"+workOrderID+"|"+key]
-	r.mu.RUnlock()
-	if !ok {
-		return nil, nil
+func (r *HandoverRepo) GetIdempotency(ctx context.Context, organizationID, workOrderID, key string) (*wodomain.Handover, error) {
+	id, err := requestResult(ctx, r.starter, r.schemaLookup, organizationID, scopeHandover+workOrderID, key, nil)
+	if err != nil || id == "" {
+		return nil, err
 	}
-	cp := h
-	return &cp, nil
+	return r.GetByWorkOrder(ctx, organizationID, workOrderID)
 }
 
-func (r *HandoverRepo) SaveIdempotency(_ context.Context, organizationID, workOrderID, key string, h wodomain.Handover) error {
-	r.mu.Lock()
-	r.idem[organizationID+"|"+workOrderID+"|"+key] = h
-	r.mu.Unlock()
-	return nil
+func (r *HandoverRepo) SaveIdempotency(ctx context.Context, organizationID, workOrderID, key string, h wodomain.Handover) error {
+	return saveRequestResult(ctx, r.starter, r.schemaLookup, organizationID, scopeHandover+workOrderID, key, h.ID, nil)
 }
 
 // ============================================================================
@@ -1833,12 +1793,14 @@ func NewPaymentRepo(starter tenant.TxStarter, schemaLookup func(ctx context.Cont
 
 func (r *PaymentRepo) Create(ctx context.Context, organizationID string, p paydomain.Payment) error {
 	return withTenantTx(ctx, r.starter, r.schemaLookup, organizationID, func(ctx context.Context, tx tenant.Tx) error {
-		err := tx.Exec(ctx, `
+		var id string
+		err := tx.QueryRow(ctx, `
 			INSERT INTO payments (
 				id, work_order_id, amount_minor, currency_code,
 				method, reference, idempotency_key, recorded_by, recorded_at
 			) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
 			ON CONFLICT (idempotency_key) DO NOTHING
+			RETURNING id::text
 		`,
 			p.ID,
 			p.WorkOrderID,
@@ -1849,7 +1811,10 @@ func (r *PaymentRepo) Create(ctx context.Context, organizationID string, p paydo
 			p.IdempotencyKey,
 			uuidOrZero(p.RecordedBy),
 			p.RecordedAt.UTC(),
-		)
+		).Scan(&id)
+		if isNoRows(err) {
+			return paydomain.ErrIdempotencyKeyReused
+		}
 		if err != nil {
 			return fmt.Errorf("insert payment: %w", err)
 		}

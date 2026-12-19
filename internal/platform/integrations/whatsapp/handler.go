@@ -68,6 +68,15 @@ type AlreadyAnsweredError struct {
 func (e *AlreadyAnsweredError) Error() string { return "the price was already answered" }
 func (e *AlreadyAnsweredError) Unwrap() error { return ErrReplyRejected }
 
+// PriceChangedError rejects a tap on an older message because a different price was sent later.
+type PriceChangedError struct {
+	// Amount is the new total, formatted as plain text.
+	Amount string
+}
+
+func (e *PriceChangedError) Error() string { return "a different price was sent later" }
+func (e *PriceChangedError) Unwrap() error { return ErrReplyRejected }
+
 // CancelRequestHandler records a customer's "Cancel booking" tap for staff to confirm.
 // Errors follow the QuotationReplyHandler rules.
 type CancelRequestHandler interface {
@@ -83,6 +92,8 @@ type Responder interface {
 type ReplyDirectory interface {
 	// ClaimReply returns true if no answer with this key was sent within window, and records one.
 	ClaimReply(ctx context.Context, key string, now time.Time, window time.Duration) (bool, error)
+	// HasReply reports whether an answer with this key was recorded.
+	HasReply(ctx context.Context, key string) (bool, error)
 	// ShopForCustomer returns the shop that last messaged this number, if any.
 	ShopForCustomer(ctx context.Context, senderDigits string) (ShopContact, error)
 }
@@ -199,7 +210,7 @@ func (h WebhookHandler) process(ctx context.Context, events ParsedWebhookEvents)
 		case err != nil:
 			h.logger().Error("whatsapp delivery status not recorded", "message_id", st.MessageID, "error", err)
 			retry = true
-		case matched:
+		case matched, h.isOwnAnswer(ctx, st.MessageID):
 			updated++
 		default:
 			unmatched++
@@ -245,6 +256,10 @@ func (h WebhookHandler) process(ctx context.Context, events ParsedWebhookEvents)
 				if errors.As(err, &earlier) {
 					text = AlreadyAnsweredAnswer(earlier.Approved, earlier.StaffTold, arabic)
 				}
+				var changed *PriceChangedError
+				if errors.As(err, &changed) {
+					text = PriceChangedAnswer(changed.Amount, arabic)
+				}
 				h.answer(ctx, "ack:"+reply.MessageID, 0, reply.SenderDigits, fixedText(text))
 			}
 		default:
@@ -279,6 +294,16 @@ func (h WebhookHandler) process(ctx context.Context, events ParsedWebhookEvents)
 	return retry
 }
 
+// isOwnAnswer recognises delivery reports for automatic answers. They are not in the outbox, and
+// refusing them would make Meta send the same report again and again.
+func (h WebhookHandler) isOwnAnswer(ctx context.Context, messageID string) bool {
+	if h.Directory == nil || messageID == "" {
+		return false
+	}
+	ok, err := h.Directory.HasReply(ctx, "sent:"+messageID)
+	return err == nil && ok
+}
+
 // answer sends body once per key within window (window 0 means once ever). Failures are logged
 // and never make Meta redeliver: an answer is a courtesy, not part of the decision.
 func (h WebhookHandler) answer(ctx context.Context, key string, window time.Duration, senderDigits string, body func() string) bool {
@@ -305,9 +330,15 @@ func (h WebhookHandler) answer(ctx context.Context, key string, window time.Dura
 	}
 	sendCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
-	if _, err := h.Responder.SendReply(sendCtx, "+"+strings.TrimPrefix(senderDigits, "+"), text); err != nil {
+	res, err := h.Responder.SendReply(sendCtx, "+"+strings.TrimPrefix(senderDigits, "+"), text)
+	if err != nil {
 		h.logger().Warn("whatsapp answer not sent", "error", err)
 		return false
+	}
+	if res.MessageID != "" {
+		if _, err := h.Directory.ClaimReply(ctx, "sent:"+res.MessageID, now, window); err != nil {
+			h.logger().Warn("whatsapp answer id not saved", "error", err)
+		}
 	}
 	return true
 }

@@ -238,3 +238,32 @@ func TestPGNotifications_DismissFailed(t *testing.T) {
 		t.Fatalf("after dismissing all: this shop %d, the other shop %d", a, b)
 	}
 }
+
+// The customer's page shows the staff's note and how the price is made up, but nothing from the inspection.
+func TestPGOrder_TrackingPageShowsPriceAndNote(t *testing.T) {
+	env, _ := setupPhaseCTestEnv(t, "none", "mock")
+	shop := newShop(t, env, "trackprice")
+	id, _ := shop.workOrder(shop.customer("Sara Ali", false))
+	shop.want(http.StatusCreated, http.MethodPost, "/api/v1/work-orders/"+id+"/inspections", `{"is_repairable":true,"findings":"SECRET-FINDING","notes":"SECRET-NOTE","estimated_amount":{"amount_minor":99900,"currency":"AED"}}`)
+	shop.want(http.StatusCreated, http.MethodPost, "/api/v1/work-orders/"+id+"/quotations",
+		`{"line_items":[`+aedLine("Service", 20000)+`,`+aedLine("Screen", 10000)+`],"tax_amount":{"amount_minor":1500,"currency":"AED"},"discount_amount":{"amount_minor":500,"currency":"AED"},"notes":"3 months warranty"}`)
+	var link struct {
+		TrackURL string `json:"track_url"`
+	}
+	_ = json.Unmarshal(shop.want(http.StatusCreated, http.MethodPost, "/api/v1/work-orders/"+id+"/tracking-link", `{}`), &link)
+	token := link.TrackURL[strings.LastIndex(link.TrackURL, "/")+1:]
+	raw := string(shop.want(http.StatusOK, http.MethodGet, "/api/v1/public/track/"+token, ""))
+	for _, want := range []string{
+		`"notes":"3 months warranty"`,
+		`"lines":[{"description":"Service","quantity":1,"total":{"amount_minor":20000,"currency":"AED"}},{"description":"Screen","quantity":1,"total":{"amount_minor":10000,"currency":"AED"}}]`,
+		`"discount_amount":{"amount_minor":500,"currency":"AED"}`, `"tax_amount":{"amount_minor":1500,"currency":"AED"}`,
+		`"total_amount":{"amount_minor":31000,"currency":"AED"}`,
+	} {
+		if !strings.Contains(raw, want) {
+			t.Fatalf("missing %s in %s", want, raw)
+		}
+	}
+	if strings.Contains(raw, "SECRET") || strings.Contains(raw, "99900") {
+		t.Fatalf("inspection details reached the customer: %s", raw)
+	}
+}

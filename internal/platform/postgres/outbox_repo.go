@@ -159,6 +159,10 @@ func (r *OutboxRepo) Enqueue(ctx context.Context, job outbox.OutboxJob) (outbox.
 	return stored, inserted, nil
 }
 
+// abandonedAfter is when a message taken by a worker that stopped is tried again. It is longer than
+// a whole batch can take, so a working worker never loses its message to another one.
+const abandonedAfter = 15 * time.Minute
+
 // ClaimPending atomically claims up to limit due PENDING jobs across all active READY tenant schemas
 // using FOR UPDATE SKIP LOCKED inside each tenant transaction.
 func (r *OutboxRepo) ClaimPending(ctx context.Context, now time.Time, limit int) ([]outbox.OutboxJob, error) {
@@ -189,12 +193,23 @@ func (r *OutboxRepo) ClaimPending(ctx context.Context, now time.Time, limit int)
 		}
 
 		err = tenant.WithTenantTx(tctx, r.starter, func(ctx context.Context, tx tenant.Tx) error {
+			// A price that was replaced, answered or cancelled while its message waited is not sent.
+			if err := tx.Exec(ctx, `
+				UPDATE notification_outbox n
+				SET status = 'SKIPPED', updated_at = $1, last_error = 'the price changed before this message was sent',
+					payload_json = jsonb_set(n.payload_json, '{status}', '""'::jsonb)
+				WHERE n.status = 'PENDING' AND n.event_type = 'QUOTATION_READY'
+				  AND EXISTS (SELECT 1 FROM quotations q
+					WHERE q.id::text = n.payload_json->'params'->>'quotation_id' AND q.status <> 'SENT')
+			`, nowUTC); err != nil {
+				return fmt.Errorf("skip outdated price messages in %s: %w", info.SchemaName, err)
+			}
 			rows, err := tx.Query(ctx, `
 				WITH due AS (
 					SELECT id
 					FROM notification_outbox
-					WHERE status = 'PENDING'
-					  AND next_attempt_at <= $1
+					WHERE (status = 'PENDING' AND next_attempt_at <= $1)
+					   OR (status = 'PROCESSING' AND updated_at < $4)
 					ORDER BY next_attempt_at ASC, id ASC
 					LIMIT $2
 					FOR UPDATE SKIP LOCKED
@@ -207,7 +222,7 @@ func (r *OutboxRepo) ClaimPending(ctx context.Context, now time.Time, limit int)
 				RETURNING n.id::text, n.event_type, n.channel, n.work_order_id::text,
 					n.recipient_e164, n.payload_json, n.status, n.idempotency_key,
 					n.attempt_count, n.last_error, n.next_attempt_at, n.created_at, n.updated_at
-			`, nowUTC, remaining, nowUTC)
+			`, nowUTC, remaining, nowUTC, nowUTC.Add(-abandonedAfter))
 			if err != nil {
 				return fmt.Errorf("claim pending outbox jobs in %s: %w", info.SchemaName, err)
 			}

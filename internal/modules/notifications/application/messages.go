@@ -159,12 +159,15 @@ type MessageDeps struct {
 	AutoSendAvailable bool
 	// RenderTemplate fills the approved wording for an event and style (quotation version 2+ is
 	// an extra charge). vars use the keys first_name, shop, item, ref, amount.
-	RenderTemplate func(event string, quotationVersion int, style string, vars map[string]string) (string, bool)
+	RenderTemplate func(event string, extraCharge bool, style string, vars map[string]string) (string, bool)
 	// TemplatePreviews returns kind → style → example for the settings screen. The values are
 	// JSON-ready (text and button labels).
 	TemplatePreviews func() any
 	Logger           *slog.Logger
 }
+
+// ParamPriceKind tells the sender which wording a price message uses: "first" or "extra".
+const ParamPriceKind = "price_kind"
 
 // MessageEventInput is a committed work order milestone.
 type MessageEventInput struct {
@@ -178,6 +181,8 @@ type MessageEventInput struct {
 	QuotationVersion int
 	QuoteTotalMinor  int64
 	Currency         string
+	// ExtraCharge is true when the customer had already agreed to a price for this order.
+	ExtraCharge bool
 	// WhatsAppMode of the work order: "DISABLED" sends nothing, "MANUAL" never sends without review.
 	WhatsAppMode string
 }
@@ -407,6 +412,10 @@ func (s *Service) NotifyWorkOrderEvent(ctx context.Context, organizationID strin
 		params["quotation_id"] = ev.QuotationID
 		params["quotation_version"] = fmt.Sprint(ev.QuotationVersion)
 		params["amount_formatted"] = amount
+		params[ParamPriceKind] = "first"
+		if ev.ExtraCharge {
+			params[ParamPriceKind] = "extra"
+		}
 	}
 	if status == MessagePending {
 		text = s.fillTrackingLink(ctx, organizationID, ev.WorkOrderID, ev.ActorUserID, text)
@@ -434,11 +443,15 @@ func (s *Service) automaticText(event string, params map[string]string, style st
 	}
 	version := 0
 	_, _ = fmt.Sscan(params["quotation_version"], &version)
+	extra := version > 1 // older stored messages do not say
+	if kind := params[ParamPriceKind]; kind != "" {
+		extra = kind == "extra"
+	}
 	first := strings.TrimSpace(params["customer_name"])
 	if i := strings.IndexAny(first, " \t"); i > 0 {
 		first = first[:i]
 	}
-	return s.msgDeps.RenderTemplate(event, version, style, map[string]string{
+	return s.msgDeps.RenderTemplate(event, extra, style, map[string]string{
 		"first_name": first,
 		"shop":       params["shop_name"],
 		"item":       params["item_name"],

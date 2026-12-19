@@ -137,6 +137,8 @@ func writePaymentError(w http.ResponseWriter, r *http.Request, err error) {
 		writeError(w, r, http.StatusBadRequest, "MISSING_IDEMPOTENCY_KEY", err.Error())
 	case errors.Is(err, domain.ErrInvalidPayment), errors.Is(err, domain.ErrCurrencyMismatch):
 		writeError(w, r, http.StatusBadRequest, "VALIDATION_ERROR", err.Error())
+	case errors.Is(err, domain.ErrIdempotencyKeyReused):
+		writeError(w, r, http.StatusConflict, "PAYMENT_ALREADY_RECORDED", "The earlier payment was already recorded, with a different amount or method. Check the recorded payments before adding another one.")
 	case errors.Is(err, domain.ErrSubscriptionReadOnly):
 		writeError(w, r, http.StatusForbidden, "SUBSCRIPTION_READ_ONLY", "Organization subscription does not permit write operations.")
 	default:

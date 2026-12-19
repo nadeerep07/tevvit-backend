@@ -29,6 +29,12 @@ type WorkOrderPaymentPort interface {
 	UpdateWorkOrderPaymentTotals(ctx context.Context, organizationID, workOrderID string, totalPaidMinor int64, paymentStatus domain.PaymentStatus) error
 }
 
+// orderLocker is implemented by ports that can keep an order unchanged while a payment is recorded,
+// and save the payment and the order's payment status together.
+type orderLocker interface {
+	InOrderTx(ctx context.Context, organizationID, workOrderID string, fn func(ctx context.Context) error) error
+}
+
 // RecordPaymentInput carries fields for recording a full or partial customer payment.
 type RecordPaymentInput struct {
 	AmountMinor    int64
@@ -118,15 +124,34 @@ func (s *Service) RecordPayment(ctx context.Context, organizationID, workOrderID
 		}
 	}
 
-	// Serialize idempotent check + insert + total recalculation to prevent concurrent double-counting.
+	// Check, insert and new total belong together: otherwise staff could be told that a payment
+	// failed although it was stored, and record it a second time.
+	if locker, ok := s.workOrders.(orderLocker); ok {
+		var payment domain.Payment
+		err := locker.InOrderTx(ctx, orgID, woID, func(ctx context.Context) error {
+			var err error
+			payment, err = s.recordPayment(ctx, orgID, woID, idemKey, in)
+			return err
+		})
+		if err != nil {
+			return domain.Payment{}, err
+		}
+		return payment, nil
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.recordPayment(ctx, orgID, woID, idemKey, in)
+}
 
+func (s *Service) recordPayment(ctx context.Context, orgID, woID, idemKey string, in RecordPaymentInput) (domain.Payment, error) {
 	existing, err := s.repo.GetByIdempotencyKey(ctx, orgID, woID, idemKey)
 	if err != nil {
 		return domain.Payment{}, err
 	}
 	if existing != nil {
+		if existing.AmountMinor != in.AmountMinor || existing.Method != in.Method {
+			return domain.Payment{}, domain.ErrIdempotencyKeyReused
+		}
 		return *existing, nil
 	}
 

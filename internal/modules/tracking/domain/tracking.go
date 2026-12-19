@@ -87,14 +87,27 @@ type PublicMilestone struct {
 	OccurredAt time.Time
 }
 
+// PriceLine is one part of a quoted price, in the quotation's currency.
+type PriceLine struct {
+	Description string
+	Quantity    int
+	TotalMinor  int64
+}
+
 // PublicQuotation exposes the active quotation and its version-bound approval nonce.
 type PublicQuotation struct {
-	ID            string
-	Version       int
-	Status        string
-	TotalMinor    int64
-	CurrencyCode  string
-	Diagnosis     string
+	ID           string
+	Version      int
+	Status       string
+	TotalMinor   int64
+	CurrencyCode string
+	Diagnosis    string
+	// Notes is the staff's note for the customer. Lines, discount and tax add up to TotalMinor;
+	// they are empty when there is no breakdown.
+	Notes         string
+	Lines         []PriceLine
+	DiscountMinor int64
+	TaxMinor      int64
 	ExpiresAt     *time.Time
 	ApprovalNonce string
 	CanDecide     bool

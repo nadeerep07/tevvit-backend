@@ -26,6 +26,8 @@ type WorkOrderEvent struct {
 	QuotationVersion int
 	QuoteTotalMinor  int64
 	Currency         string
+	// ExtraCharge is true when the customer had already agreed to a price for this order.
+	ExtraCharge bool
 	// WhatsAppMode is the work order's own choice: AUTO follows the shop settings,
 	// MANUAL always waits for a person, DISABLED sends nothing for this order.
 	WhatsAppMode string

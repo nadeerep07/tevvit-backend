@@ -529,6 +529,15 @@ func (a rtWorkOrderPaymentPortAdapter) GetWorkOrderPaymentTarget(ctx context.Con
 	}, nil
 }
 
+// InOrderTx keeps the order locked while a payment is recorded.
+func (a rtWorkOrderPaymentPortAdapter) InOrderTx(ctx context.Context, organizationID, workOrderID string, fn func(ctx context.Context) error) error {
+	err := a.wo.InOrderTx(ctx, organizationID, workOrderID, fn)
+	if errors.Is(err, wodomain.ErrWorkOrderNotFound) {
+		return paydomain.ErrWorkOrderNotFound
+	}
+	return err
+}
+
 func (a rtWorkOrderPaymentPortAdapter) UpdateWorkOrderPaymentTotals(ctx context.Context, organizationID, workOrderID string, totalPaidMinor int64, paymentStatus paydomain.PaymentStatus) error {
 	err := a.wo.UpdatePaymentTotals(ctx, organizationID, workOrderID, totalPaidMinor, wodomain.PaymentStatus(paymentStatus))
 	if errors.Is(err, wodomain.ErrWorkOrderNotFound) {
@@ -593,15 +602,21 @@ func (a rtTrackingWorkOrderAdapter) GetTrackingSnapshot(ctx context.Context, org
 		q := detail.Quotations[i]
 		if q.Status == wodomain.QuotationStatusSent || q.Status == wodomain.QuotationStatusApproved {
 			activeQ = &trackapp.QuotationSnapshot{
-				ID:           q.ID,
-				WorkOrderID:  q.WorkOrderID,
-				Version:      q.Version,
-				Status:       string(q.Status),
-				TotalMinor:   q.TotalMinor,
-				CurrencyCode: q.CurrencyCode,
-				Diagnosis:    q.Diagnosis,
-				ExpiresAt:    q.ExpiresAt,
-				CanDecide:    q.CanDecide(now),
+				ID:            q.ID,
+				WorkOrderID:   q.WorkOrderID,
+				Version:       q.Version,
+				Status:        string(q.Status),
+				TotalMinor:    q.TotalMinor,
+				CurrencyCode:  q.CurrencyCode,
+				Diagnosis:     q.Diagnosis,
+				Notes:         q.Notes,
+				DiscountMinor: q.DiscountMinor,
+				TaxMinor:      q.TaxMinor,
+				ExpiresAt:     q.ExpiresAt,
+				CanDecide:     wo.Status == wodomain.StatusAwaitingCustomerApproval && q.CanDecide(now),
+			}
+			for _, l := range q.PriceLines() {
+				activeQ.Lines = append(activeQ.Lines, trackdomain.PriceLine{Description: l.Description, Quantity: l.Quantity, TotalMinor: l.LineTotalMinor})
 			}
 			break
 		}

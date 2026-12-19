@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	notifapp "github.com/tevvit/tevvit-backend/internal/modules/notifications/application"
 	orgdomain "github.com/tevvit/tevvit-backend/internal/modules/organizations/domain"
 	woapp "github.com/tevvit/tevvit-backend/internal/modules/workorders/application"
 	wodomain "github.com/tevvit/tevvit-backend/internal/modules/workorders/domain"
@@ -173,6 +174,10 @@ func (a rtWhatsAppReplyAdapter) HandleQuotationReply(ctx context.Context, reply 
 		return &whatsapp.AlreadyAnsweredError{
 			Approved: earlier.Earlier == wodomain.QuotationDecisionApproved, StaffTold: earlier.StaffTold,
 		}
+	}
+	var changed *woapp.PriceChangedError
+	if errors.As(err, &changed) {
+		return &whatsapp.PriceChangedError{Amount: notifapp.FormatMinorAmount(changed.TotalMinor, changed.Currency)}
 	}
 	return classifyReplyError(err)
 }

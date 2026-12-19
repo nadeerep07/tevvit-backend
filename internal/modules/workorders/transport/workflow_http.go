@@ -67,6 +67,8 @@ type createQuotationRequest struct {
 	ExpiresAt          string                      `json:"expires_at"`
 	PreAgreed          bool                        `json:"pre_agreed"`
 	SendWhatsApp       bool                        `json:"send_whatsapp"`
+	SkipMessage        bool                        `json:"skip_customer_message"`
+	ExpectedVersion    int                         `json:"expected_version"`
 }
 
 type quotationLineItemDTO struct {
@@ -304,6 +306,9 @@ func (h Handler) CreateQuotation(w http.ResponseWriter, r *http.Request) {
 		PreAgreed:          req.PreAgreed,
 		ActorUserID:        id.UserID,
 		IdempotencyKey:     strings.TrimSpace(r.Header.Get("Idempotency-Key")),
+
+		ExpectedVersion:     req.ExpectedVersion,
+		SkipCustomerMessage: req.SkipMessage,
 	})
 	if err != nil {
 		writeWorkOrderError(w, r, err)

@@ -144,15 +144,21 @@ func (a trackingWorkOrderAdapter) GetTrackingSnapshot(ctx context.Context, organ
 		q := detail.Quotations[i]
 		if q.Status == wodomain.QuotationStatusSent || q.Status == wodomain.QuotationStatusApproved {
 			activeQ = &trackapp.QuotationSnapshot{
-				ID:           q.ID,
-				WorkOrderID:  q.WorkOrderID,
-				Version:      q.Version,
-				Status:       string(q.Status),
-				TotalMinor:   q.TotalMinor,
-				CurrencyCode: q.CurrencyCode,
-				Diagnosis:    q.Diagnosis,
-				ExpiresAt:    q.ExpiresAt,
-				CanDecide:    q.CanDecide(now),
+				ID:            q.ID,
+				WorkOrderID:   q.WorkOrderID,
+				Version:       q.Version,
+				Status:        string(q.Status),
+				TotalMinor:    q.TotalMinor,
+				CurrencyCode:  q.CurrencyCode,
+				Diagnosis:     q.Diagnosis,
+				Notes:         q.Notes,
+				DiscountMinor: q.DiscountMinor,
+				TaxMinor:      q.TaxMinor,
+				ExpiresAt:     q.ExpiresAt,
+				CanDecide:     wo.Status == wodomain.StatusAwaitingCustomerApproval && q.CanDecide(now),
+			}
+			for _, l := range q.PriceLines() {
+				activeQ.Lines = append(activeQ.Lines, trackdomain.PriceLine{Description: l.Description, Quantity: l.Quantity, TotalMinor: l.LineTotalMinor})
 			}
 			break
 		}
@@ -707,6 +713,6 @@ func (n WorkOrderMessageNotifier) NotifyWorkOrderEvent(ctx context.Context, orga
 		Event: ev.Event, WorkOrderID: ev.WorkOrderID, ReferenceID: ev.ReferenceID, CustomerID: ev.CustomerID,
 		ItemName: ev.ItemName, ActorUserID: ev.ActorUserID, QuotationID: ev.QuotationID,
 		QuotationVersion: ev.QuotationVersion, QuoteTotalMinor: ev.QuoteTotalMinor, Currency: ev.Currency,
-		WhatsAppMode: ev.WhatsAppMode,
+		WhatsAppMode: ev.WhatsAppMode, ExtraCharge: ev.ExtraCharge,
 	})
 }

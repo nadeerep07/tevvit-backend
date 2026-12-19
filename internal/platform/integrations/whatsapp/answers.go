@@ -65,6 +65,14 @@ func AlreadyAnsweredAnswer(approved, staffTold, arabic bool) string {
 	}
 }
 
+// PriceChangedAnswer points a customer who tapped an older message to the newest price.
+func PriceChangedAnswer(amount string, arabic bool) string {
+	if arabic {
+		return "أرسل المحل سعراً جديداً لاحقاً: " + amount + ". يرجى استخدام الأزرار في أحدث رسالة. قد تصل خلال دقيقة أو دقيقتين."
+	}
+	return "The shop has sent a newer price: " + amount + ". Please use the buttons in the newest message. It can take a minute or two to arrive."
+}
+
 // TypedMessageAnswer is sent (at most once a day) when a customer types instead of using the
 // buttons. Tevvit does not read or keep what they wrote, so it says so and points to the shop.
 func TypedMessageAnswer(shop ShopContact) string {

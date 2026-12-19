@@ -199,7 +199,8 @@ func (r *MessageRepo) GetCustomerMessage(ctx context.Context, organizationID, me
 }
 
 // ResolveCustomerMessage changes an AWAITING_REVIEW message. Moving to PENDING hands it to the
-// delivery worker with the final text; the WHERE clause makes double-sends impossible.
+// delivery worker with the final text. The WHERE clause makes double-sends impossible and refuses
+// a price that was replaced or answered, for example on a screen that was not refreshed.
 func (r *MessageRepo) ResolveCustomerMessage(ctx context.Context, organizationID, messageID, status, text string, params map[string]string, actorUserID string, now time.Time) (notifapp.CustomerMessage, error) {
 	if !uuidRegex.MatchString(strings.TrimSpace(messageID)) {
 		return notifapp.CustomerMessage{}, notifdomain.ErrMessageNotFound
@@ -231,6 +232,9 @@ SET status = $2,
     next_attempt_at = $6,
     updated_at = $6
 WHERE id = $1 AND status = 'AWAITING_REVIEW'
+  AND ($2 = 'SKIPPED' OR event_type <> 'QUOTATION_READY' OR EXISTS (
+    SELECT 1 FROM notification_outbox n LEFT JOIN work_orders w ON w.id = n.work_order_id
+    WHERE n.id = $1 AND `+waitingMessageIsCurrent+`))
 RETURNING id::text`, messageID, status, text, envStatus, nullableUUID(actorUserID), now.UTC(), string(extraJSON)).Scan(&id)
 		if isNoRows(err) {
 			var exists bool

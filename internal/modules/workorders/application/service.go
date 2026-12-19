@@ -3,6 +3,7 @@ package application
 import (
 	"context"
 	"crypto/rand"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -431,11 +432,6 @@ func (s *Service) CreateWorkOrder(ctx context.Context, organizationID string, in
 	}
 
 	refCfg := s.resolveReferenceConfig(ctx, orgID)
-	refID, err := s.allocateReferenceID(ctx, orgID, refCfg.Format, now)
-	if err != nil {
-		return domain.WorkOrder{}, err
-	}
-
 	woID, err := newUUIDv4()
 	if err != nil {
 		return domain.WorkOrder{}, err
@@ -448,7 +444,6 @@ func (s *Service) CreateWorkOrder(ctx context.Context, organizationID string, in
 	wo := domain.WorkOrder{
 		ID:                   woID,
 		OrganizationID:       orgID,
-		ReferenceID:          refID,
 		CustomerID:           customerID,
 		CategoryID:           categoryID,
 		AssignedTechnicianID: strings.TrimSpace(in.AssignedTechnicianID),
@@ -484,15 +479,34 @@ func (s *Service) CreateWorkOrder(ctx context.Context, organizationID string, in
 		},
 	}
 
-	if err := wo.Validate(); err != nil {
-		return domain.WorkOrder{}, err
+	err = s.InOrderTx(ctx, orgID, "", func(ctx context.Context) error {
+		var err error
+		if wo.ReferenceID, err = s.allocateReferenceID(ctx, orgID, refCfg.Format, now); err != nil {
+			return err
+		}
+		if err := wo.Validate(); err != nil {
+			return err
+		}
+		if err := s.workOrders.Create(ctx, orgID, wo); err != nil {
+			return err
+		}
+		if idemKey != "" {
+			return s.workOrders.SaveCreateIdempotency(ctx, orgID, idemKey, wo.ID)
+		}
+		return nil
+	})
+	if errors.Is(err, ErrDuplicateRequest) {
+		// The same request was sent twice at once; only one order exists.
+		existing, getErr := s.workOrders.GetCreateIdempotency(ctx, orgID, idemKey)
+		if getErr != nil {
+			return domain.WorkOrder{}, getErr
+		}
+		if existing != nil {
+			return *existing, nil
+		}
 	}
-
-	if err := s.workOrders.Create(ctx, orgID, wo); err != nil {
+	if err != nil {
 		return domain.WorkOrder{}, err
-	}
-	if idemKey != "" {
-		_ = s.workOrders.SaveCreateIdempotency(ctx, orgID, idemKey, wo.ID)
 	}
 	s.emit(ctx, orgID, WorkOrderEvent{
 		Event: EventWorkOrderReceived, WorkOrderID: wo.ID, ReferenceID: wo.ReferenceID,
@@ -535,8 +549,8 @@ func (s *Service) GetWorkOrderDetail(ctx context.Context, organizationID, workOr
 		Attachments: []AttachmentView{},
 	}
 	if s.customers != nil {
-		if cust, err := s.customers.GetCustomerSummary(ctx, organizationID, wo.CustomerID); err == nil {
-			detail.Customer = cust
+		if detail.Customer, err = s.customers.GetCustomerSummary(ctx, organizationID, wo.CustomerID); err != nil {
+			return WorkOrderDetail{}, fmt.Errorf("load customer of work order: %w", err)
 		}
 	}
 	if cat, err := s.categories.GetByID(ctx, organizationID, wo.CategoryID); err == nil {
@@ -545,11 +559,16 @@ func (s *Service) GetWorkOrderDetail(ctx context.Context, organizationID, workOr
 	if ins, err := s.inspections.ListByWorkOrder(ctx, organizationID, wo.ID); err == nil {
 		detail.Inspections = ins
 	}
-	if qs, err := s.quotations.ListByWorkOrder(ctx, organizationID, wo.ID); err == nil {
-		detail.Quotations = qs
+	// A missing price or payment must never look like "no price" or "not paid".
+	if detail.Quotations, err = s.quotations.ListByWorkOrder(ctx, organizationID, wo.ID); err != nil {
+		return WorkOrderDetail{}, fmt.Errorf("load prices of work order: %w", err)
 	}
 	if s.payments != nil {
-		if ps, err := s.payments.ListPaymentsByWorkOrder(ctx, organizationID, wo.ID); err == nil && ps != nil {
+		ps, err := s.payments.ListPaymentsByWorkOrder(ctx, organizationID, wo.ID)
+		if err != nil {
+			return WorkOrderDetail{}, fmt.Errorf("load payments of work order: %w", err)
+		}
+		if ps != nil {
 			detail.Payments = ps
 		}
 	}
@@ -592,55 +611,73 @@ func (s *Service) ExecuteTransition(ctx context.Context, organizationID, workOrd
 		return domain.WorkOrder{}, err
 	}
 
+	var updated domain.WorkOrder
+	var prevStatus domain.Status
+	changed := false
+	err = s.InOrderTx(ctx, orgID, woID, func(ctx context.Context) error {
+		var err error
+		updated, prevStatus, changed, err = s.executeTransition(ctx, orgID, woID, action, in)
+		return err
+	})
+	if err != nil {
+		return domain.WorkOrder{}, err
+	}
+	if changed {
+		s.emitStatusChange(ctx, orgID, prevStatus, updated, strings.TrimSpace(in.ActorUserID))
+	}
+	return updated, nil
+}
+
+func (s *Service) executeTransition(ctx context.Context, orgID, woID string, action domain.Action, in TransitionInput) (domain.WorkOrder, domain.Status, bool, error) {
 	idemKey := strings.TrimSpace(in.IdempotencyKey)
 	if idemKey != "" {
 		existing, err := s.workOrders.GetTransitionIdempotency(ctx, orgID, woID, idemKey)
 		if err != nil {
-			return domain.WorkOrder{}, err
+			return domain.WorkOrder{}, "", false, err
 		}
 		if existing != nil {
-			return *existing, nil
+			return *existing, "", false, nil
 		}
 	}
 
 	wo, err := s.workOrders.GetByID(ctx, orgID, woID)
 	if err != nil {
-		return domain.WorkOrder{}, err
+		return domain.WorkOrder{}, "", false, err
 	}
 	if wo == nil {
-		return domain.WorkOrder{}, domain.ErrWorkOrderNotFound
+		return domain.WorkOrder{}, "", false, domain.ErrWorkOrderNotFound
 	}
 
 	if wo.Version != in.ExpectedVersion {
-		return domain.WorkOrder{}, domain.ErrVersionConflict
+		return domain.WorkOrder{}, "", false, domain.ErrVersionConflict
 	}
 
 	nextStatus, err := domain.NextStatus(wo.Status, action)
 	if err != nil {
-		return domain.WorkOrder{}, err
+		return domain.WorkOrder{}, "", false, err
 	}
 	if !domain.CanTransition(wo.Status, nextStatus) {
-		return domain.WorkOrder{}, domain.ErrInvalidTransition
+		return domain.WorkOrder{}, "", false, domain.ErrInvalidTransition
 	}
 
 	if action == domain.ActionContinueAgreedPrice {
 		agreed, err := s.hasApprovedQuotation(ctx, orgID, woID)
 		if err != nil {
-			return domain.WorkOrder{}, err
+			return domain.WorkOrder{}, "", false, err
 		}
 		if !agreed {
-			return domain.WorkOrder{}, fmt.Errorf("%w: the customer has not approved an earlier price", domain.ErrInvalidTransition)
+			return domain.WorkOrder{}, "", false, fmt.Errorf("%w: the customer has not approved an earlier price", domain.ErrInvalidTransition)
 		}
 	}
 
 	reason := strings.TrimSpace(in.Reason)
 	if action == domain.ActionCancel && reason == "" {
-		return domain.WorkOrder{}, fmt.Errorf("%w: cancellation reason is required", domain.ErrInvalidWorkOrder)
+		return domain.WorkOrder{}, "", false, fmt.Errorf("%w: cancellation reason is required", domain.ErrInvalidWorkOrder)
 	}
 
 	histID, err := newUUIDv4()
 	if err != nil {
-		return domain.WorkOrder{}, err
+		return domain.WorkOrder{}, "", false, err
 	}
 
 	actorType := in.ActorType
@@ -671,13 +708,20 @@ func (s *Service) ExecuteTransition(ctx context.Context, organizationID, workOrd
 	})
 
 	if err := s.workOrders.UpdateWithVersion(ctx, orgID, updated, in.ExpectedVersion); err != nil {
-		return domain.WorkOrder{}, err
+		return domain.WorkOrder{}, "", false, err
 	}
 	if idemKey != "" {
-		_ = s.workOrders.SaveTransitionIdempotency(ctx, orgID, woID, idemKey, updated)
+		if err := s.workOrders.SaveTransitionIdempotency(ctx, orgID, woID, idemKey, updated); err != nil {
+			return domain.WorkOrder{}, "", false, err
+		}
 	}
-	s.emitStatusChange(ctx, orgID, prevStatus, updated, strings.TrimSpace(in.ActorUserID))
-	return updated, nil
+	if action == domain.ActionCancel {
+		// Nobody can approve a price of a cancelled order any more.
+		if _, err := s.quotations.SupersedeOpenByWorkOrder(ctx, orgID, woID); err != nil {
+			return domain.WorkOrder{}, "", false, err
+		}
+	}
+	return updated, prevStatus, true, nil
 }
 
 // hasApprovedQuotation reports whether an approved price still stands. Declining a later price
