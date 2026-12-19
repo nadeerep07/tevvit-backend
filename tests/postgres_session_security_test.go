@@ -247,3 +247,101 @@ func TestPGSessionSecurity_WorkspaceQuickDoubleRefresh(t *testing.T) {
 		t.Fatalf("refresh after sign-out = %d, want 401", code)
 	}
 }
+
+// "Keep me signed in on this phone" lasts days, only in Workspace, and the shop can still end it at once.
+func TestPGSessionSecurity_WorkspaceKeepsOwnDeviceSignedIn(t *testing.T) {
+	env, _ := setupPhaseCTestEnv(t, "none", "mock")
+	shop := newShop(t, env, "keepdevice")
+	email := fmt.Sprintf("keep-%s@shop.test", strings.ReplaceAll(testUUIDv7(t), "-", ""))
+	env.createdUserEmails = append(env.createdUserEmails, email)
+	const temp, perm = "TempPass!2026Dev1", "PermPass!2026Dev1"
+	var staff struct {
+		UserID string `json:"user_id"`
+	}
+	_ = json.Unmarshal(shop.want(http.StatusCreated, http.MethodPost, "/api/v1/organization/staff", fmt.Sprintf(`{"email":%q,"full_name":"Staff","role_key":"technician","password":%q}`, email, temp)), &staff)
+	_, first := env.login(email, temp, "shop", shop.orgID)
+	if c, _ := env.doHTTP(http.MethodPost, "/api/v1/auth/change-password", first.AccessToken, fmt.Sprintf(`{"current_password":%q,"new_password":%q}`, temp, perm)); c != http.StatusOK {
+		t.Fatalf("change-password = %d", c)
+	}
+
+	type signedIn struct {
+		access, policy string
+		cookies        []*http.Cookie
+		csrf           string
+	}
+	send := func(app, path, body string, prev *signedIn) (int, signedIn) {
+		t.Helper()
+		req, _ := http.NewRequestWithContext(env.ctx, http.MethodPost, env.server.URL+path, strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-Tevvit-App", app)
+		if prev != nil {
+			for _, c := range prev.cookies {
+				req.AddCookie(c)
+			}
+			req.Header.Set("X-CSRF-Token", prev.csrf)
+		}
+		res, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer res.Body.Close()
+		var out struct {
+			Access string `json:"access_token"`
+			Policy string `json:"session_policy"`
+		}
+		_ = json.NewDecoder(res.Body).Decode(&out)
+		s := signedIn{access: out.Access, policy: out.Policy, cookies: res.Cookies()}
+		for _, c := range res.Cookies() {
+			if strings.Contains(c.Name, "csrf") {
+				s.csrf = c.Value
+			}
+		}
+		return res.StatusCode, s
+	}
+	login := func(app string, remember bool) signedIn {
+		t.Helper()
+		code, s := send(app, "/api/v1/auth/login", fmt.Sprintf(`{"email":%q,"password":%q,"audience":"shop","client_type":"web","remember_device":%t}`, email, perm, remember), nil)
+		if code != http.StatusOK {
+			t.Fatalf("login = %d", code)
+		}
+		return s
+	}
+	age := func(d string) {
+		t.Helper()
+		if _, err := env.db.ExecContext(env.ctx, `UPDATE platform.sessions SET last_activity_at = last_activity_at - $1::interval WHERE user_id = $2`, d, staff.UserID); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if s := login("shop-web", false); s.policy != "workspace" || s.cookies[0].MaxAge > 12*3600 {
+		t.Fatalf("normal sign-in = %s for %ds", s.policy, s.cookies[0].MaxAge)
+	}
+	if s := login("owner-admin", true); s.policy != "owner_admin" {
+		t.Fatalf("Business must ignore remember_device, got %s", s.policy)
+	}
+
+	s := login("shop-web", true)
+	if s.policy != "workspace_device" || s.cookies[0].MaxAge != 7*24*3600 {
+		t.Fatalf("own device = %s for %ds, want workspace_device for 7 days", s.policy, s.cookies[0].MaxAge)
+	}
+	age("6 days")
+	code, s2 := send("shop-web", "/api/v1/auth/refresh", `{"client_type":"web"}`, &s)
+	if code != http.StatusOK || s2.policy != "workspace_device" {
+		t.Fatalf("refresh after 6 days = %d %s", code, s2.policy)
+	}
+	// Deactivating the staff member ends the phone's session immediately.
+	shop.want(http.StatusOK, http.MethodPost, "/api/v1/organization/staff/"+staff.UserID+"/deactivate", `{}`)
+	if c, _ := env.doHTTP(http.MethodGet, "/api/v1/me", s2.access, ""); c != http.StatusUnauthorized && c != http.StatusForbidden {
+		t.Fatalf("deactivated staff = %d, want signed out", c)
+	}
+	if code, _ := send("shop-web", "/api/v1/auth/refresh", `{"client_type":"web"}`, &s2); code == http.StatusOK {
+		t.Fatal("deactivated staff could refresh")
+	}
+	shop.want(http.StatusOK, http.MethodPost, "/api/v1/organization/staff/"+staff.UserID+"/reactivate", `{}`)
+
+	s = login("shop-web", true)
+	age("8 days")
+	if code, _ := send("shop-web", "/api/v1/auth/refresh", `{"client_type":"web"}`, &s); code != http.StatusUnauthorized {
+		t.Fatalf("refresh after 8 unused days = %d, want 401", code)
+	}
+}

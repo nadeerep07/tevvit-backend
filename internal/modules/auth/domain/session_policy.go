@@ -13,7 +13,9 @@ const (
 	SessionPolicyHQ        SessionPolicyKey = "hq"
 	SessionPolicyOwner     SessionPolicyKey = "owner_admin"
 	SessionPolicyWorkspace SessionPolicyKey = "workspace"
-	SessionPolicyMobile    SessionPolicyKey = "mobile"
+	// SessionPolicyWorkspaceDevice is Workspace on a staff member's own device, chosen at sign-in.
+	SessionPolicyWorkspaceDevice SessionPolicyKey = "workspace_device"
+	SessionPolicyMobile          SessionPolicyKey = "mobile"
 )
 
 // SessionPolicy bounds access tokens, inactivity, and total authenticated time.
@@ -32,16 +34,17 @@ type SessionPolicies map[SessionPolicyKey]SessionPolicy
 // DefaultSessionPolicies returns the founder-approved session limits.
 func DefaultSessionPolicies() SessionPolicies {
 	return SessionPolicies{
-		SessionPolicyHQ:        {AccessTokenTTL: 5 * time.Minute, IdleTimeout: 10 * time.Minute, AbsoluteTimeout: 4 * time.Hour},
-		SessionPolicyOwner:     {AccessTokenTTL: 10 * time.Minute, IdleTimeout: 15 * time.Minute, AbsoluteTimeout: 8 * time.Hour},
-		SessionPolicyWorkspace: {AccessTokenTTL: 15 * time.Minute, IdleTimeout: 2 * time.Hour, AbsoluteTimeout: 12 * time.Hour, RotationGrace: 10 * time.Second},
-		SessionPolicyMobile:    {AccessTokenTTL: 15 * time.Minute, IdleTimeout: 30 * time.Minute, AbsoluteTimeout: 12 * time.Hour},
+		SessionPolicyHQ:              {AccessTokenTTL: 5 * time.Minute, IdleTimeout: 10 * time.Minute, AbsoluteTimeout: 4 * time.Hour},
+		SessionPolicyOwner:           {AccessTokenTTL: 10 * time.Minute, IdleTimeout: 15 * time.Minute, AbsoluteTimeout: 8 * time.Hour},
+		SessionPolicyWorkspace:       {AccessTokenTTL: 15 * time.Minute, IdleTimeout: 2 * time.Hour, AbsoluteTimeout: 12 * time.Hour, RotationGrace: 10 * time.Second},
+		SessionPolicyWorkspaceDevice: {AccessTokenTTL: 15 * time.Minute, IdleTimeout: 7 * 24 * time.Hour, AbsoluteTimeout: 30 * 24 * time.Hour, RotationGrace: 10 * time.Second},
+		SessionPolicyMobile:          {AccessTokenTTL: 15 * time.Minute, IdleTimeout: 30 * time.Minute, AbsoluteTimeout: 12 * time.Hour},
 	}
 }
 
 // Validate rejects incomplete or unsafe policy configurations.
 func (p SessionPolicies) Validate() error {
-	for _, key := range []SessionPolicyKey{SessionPolicyHQ, SessionPolicyOwner, SessionPolicyWorkspace, SessionPolicyMobile} {
+	for _, key := range []SessionPolicyKey{SessionPolicyHQ, SessionPolicyOwner, SessionPolicyWorkspace, SessionPolicyWorkspaceDevice, SessionPolicyMobile} {
 		policy, ok := p[key]
 		if !ok || policy.AccessTokenTTL <= 0 || policy.IdleTimeout <= 0 || policy.AbsoluteTimeout <= 0 {
 			return errors.New("all session policies require positive access, idle, and absolute limits")

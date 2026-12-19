@@ -3185,6 +3185,11 @@ components:
         device_name:
           type: string
           description: Optional client device label for session auditing.
+        client_type: { type: string, enum: [web, mobile] }
+        remember_device:
+          type: boolean
+          default: false
+          description: Workspace web only. Keeps this device signed in for up to 30 days, ending after 7 days without use. Ignored by other apps.
 
     RefreshTokenRequest:
       type: object

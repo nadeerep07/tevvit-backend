@@ -26,6 +26,8 @@ type loginRequest struct {
 	Audience       domain.Audience `json:"audience,omitempty"`
 	OrganizationID string          `json:"organization_id,omitempty"`
 	ClientType     string          `json:"client_type,omitempty"` // "web" or "mobile"
+	// RememberDevice keeps a Workspace web sign-in on this device; other apps ignore it.
+	RememberDevice bool `json:"remember_device,omitempty"`
 }
 
 type refreshRequest struct {
@@ -68,12 +70,16 @@ func (h Handler) Login(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	policyKey := sessionPolicyForRequest(r, req.Audience, req.ClientType)
+	if req.RememberDevice && policyKey == domain.SessionPolicyWorkspace {
+		policyKey = domain.SessionPolicyWorkspaceDevice
+	}
 	res, err := h.Service.Login(r.Context(), application.LoginInput{
 		Email:            req.Email,
 		Password:         req.Password,
 		Audience:         req.Audience,
 		OrganizationID:   req.OrganizationID,
-		SessionPolicyKey: sessionPolicyForRequest(r, req.Audience, req.ClientType),
+		SessionPolicyKey: policyKey,
 	})
 	if err != nil {
 		writeAuthError(w, r, err)

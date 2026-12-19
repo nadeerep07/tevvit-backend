@@ -346,7 +346,7 @@ func (s *Service) issueSession(
 	}
 
 	absoluteExpiresAt := now.Add(policy.AbsoluteTimeout)
-	refreshExpiresAt := now.Add(s.refreshTTL)
+	refreshExpiresAt := now.Add(max(s.refreshTTL, policy.IdleTimeout))
 	if absoluteExpiresAt.Before(refreshExpiresAt) {
 		refreshExpiresAt = absoluteExpiresAt
 	}
@@ -459,7 +459,7 @@ func (s *Service) Refresh(ctx context.Context, rawRefreshToken string) (AuthResu
 		return AuthResult{}, err
 	}
 
-	refreshExpiresAt := now.Add(s.refreshTTL)
+	refreshExpiresAt := now.Add(max(s.refreshTTL, policy.IdleTimeout))
 	if session.AbsoluteExpiresAt.Before(refreshExpiresAt) {
 		refreshExpiresAt = session.AbsoluteExpiresAt
 	}

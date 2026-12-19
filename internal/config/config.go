@@ -227,10 +227,11 @@ func (c Config) Validate() error {
 func loadSessionPolicies() (domain.SessionPolicies, error) {
 	policies := domain.DefaultSessionPolicies()
 	prefixes := map[domain.SessionPolicyKey]string{
-		domain.SessionPolicyHQ:        "SESSION_HQ",
-		domain.SessionPolicyOwner:     "SESSION_OWNER_ADMIN",
-		domain.SessionPolicyWorkspace: "SESSION_WORKSPACE",
-		domain.SessionPolicyMobile:    "SESSION_MOBILE",
+		domain.SessionPolicyHQ:              "SESSION_HQ",
+		domain.SessionPolicyOwner:           "SESSION_OWNER_ADMIN",
+		domain.SessionPolicyWorkspace:       "SESSION_WORKSPACE",
+		domain.SessionPolicyWorkspaceDevice: "SESSION_WORKSPACE_DEVICE",
+		domain.SessionPolicyMobile:          "SESSION_MOBILE",
 	}
 	for key, prefix := range prefixes {
 		policy := policies[key]
