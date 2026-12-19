@@ -238,6 +238,8 @@ type Session struct {
 	LastActivityAt       time.Time
 	PolicyIdleTimeout    time.Duration // Resolved from server configuration for atomic rotation checks.
 	RotationGrace        time.Duration // Resolved from server configuration for atomic rotation checks.
+	RecoverLostRefresh   bool          // Rotation may replace successors that were never used.
+	FirstUsedAt          *time.Time
 	RotatedAt            *time.Time
 	RevokedAt            *time.Time
 	ExpiresAt            time.Time

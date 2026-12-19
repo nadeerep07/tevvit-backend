@@ -886,7 +886,7 @@ func (r *SessionRepo) FindByID(ctx context.Context, sessionID string) (*authdoma
 	row := r.db.QueryRowContext(ctx, `
 SELECT id, user_id, audience, active_organization_id, token_family_id,
        refresh_token_hash, rotated_at, revoked_at, expires_at, created_at,
-       policy_key, absolute_expires_at, last_activity_at
+       policy_key, absolute_expires_at, last_activity_at, first_used_at
 FROM platform.sessions
 WHERE id = $1`,
 		sid,
@@ -903,7 +903,7 @@ func (r *SessionRepo) FindByRefreshTokenHash(ctx context.Context, hash string) (
 	row := r.db.QueryRowContext(ctx, `
 SELECT id, user_id, audience, active_organization_id, token_family_id,
        refresh_token_hash, rotated_at, revoked_at, expires_at, created_at,
-       policy_key, absolute_expires_at, last_activity_at
+       policy_key, absolute_expires_at, last_activity_at, first_used_at
 FROM platform.sessions
 WHERE refresh_token_hash = $1`,
 		h,
@@ -958,7 +958,30 @@ FOR UPDATE`,
 	if oldRevokedAt.Valid {
 		old.RevokedAt = &oldRevokedAt.Time
 	}
-	if old.Reused(ts, newSession.RotationGrace) {
+	lost := false
+	if newSession.RecoverLostRefresh && old.RevokedAt == nil && old.Reused(ts, newSession.RotationGrace) {
+		// The answer to the earlier refresh may never have reached the phone. If nothing issued after
+		// it was ever used, replace those sessions instead of treating the old token as stolen.
+		if err := tx.QueryRowContext(ctx, `
+SELECT NOT EXISTS (
+	SELECT 1 FROM platform.sessions
+	WHERE token_family_id = $1 AND id <> $2 AND created_at >= $3
+	  AND (first_used_at IS NOT NULL OR rotated_at IS NOT NULL))`,
+			familyID, oldSessionID, oldRotatedAt.Time,
+		).Scan(&lost); err != nil {
+			return fmt.Errorf("check unused successors: %w", err)
+		}
+		if lost {
+			if _, err := tx.ExecContext(ctx, `
+UPDATE platform.sessions SET revoked_at = COALESCE(revoked_at, $1)
+WHERE token_family_id = $2 AND id <> $3 AND created_at >= $4`,
+				ts, familyID, oldSessionID, oldRotatedAt.Time,
+			); err != nil {
+				return fmt.Errorf("replace unused successors: %w", err)
+			}
+		}
+	}
+	if !lost && old.Reused(ts, newSession.RotationGrace) {
 		if _, err := tx.ExecContext(ctx, `
 UPDATE platform.sessions
 SET revoked_at = COALESCE(revoked_at, $1)
@@ -1027,6 +1050,15 @@ INSERT INTO platform.sessions (
 		return fmt.Errorf("commit session rotate tx: %w", err)
 	}
 	committed = true
+	return nil
+}
+
+// MarkUsed records the first authenticated request of a session.
+func (r *SessionRepo) MarkUsed(ctx context.Context, sessionID string, now time.Time) error {
+	if _, err := r.db.ExecContext(ctx, `
+UPDATE platform.sessions SET first_used_at = $2 WHERE id = $1 AND first_used_at IS NULL`, sessionID, now.UTC()); err != nil {
+		return fmt.Errorf("mark session used: %w", err)
+	}
 	return nil
 }
 
@@ -1156,6 +1188,7 @@ func scanSession(row *sql.Row) (*authdomain.Session, error) {
 		activeOrg sql.NullString
 		rotatedAt sql.NullTime
 		revokedAt sql.NullTime
+		firstUsed sql.NullTime
 		policyKey string
 	)
 	err := row.Scan(
@@ -1172,6 +1205,7 @@ func scanSession(row *sql.Row) (*authdomain.Session, error) {
 		&policyKey,
 		&s.AbsoluteExpiresAt,
 		&s.LastActivityAt,
+		&firstUsed,
 	)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
@@ -1183,6 +1217,10 @@ func scanSession(row *sql.Row) (*authdomain.Session, error) {
 	s.PolicyKey = authdomain.SessionPolicyKey(policyKey)
 	if activeOrg.Valid {
 		s.ActiveOrganizationID = activeOrg.String
+	}
+	if firstUsed.Valid {
+		t := firstUsed.Time.UTC()
+		s.FirstUsedAt = &t
 	}
 	if rotatedAt.Valid {
 		t := rotatedAt.Time.UTC()

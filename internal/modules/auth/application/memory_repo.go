@@ -193,6 +193,45 @@ func (r *InMemorySessionRepository) FindByRefreshTokenHash(_ context.Context, ha
 	return &cp, nil
 }
 
+// MarkUsed records the first authenticated request of a session.
+func (r *InMemorySessionRepository) MarkUsed(_ context.Context, sessionID string, now time.Time) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if s, ok := r.byID[sessionID]; ok && s.FirstUsedAt == nil {
+		ts := now.UTC()
+		s.FirstUsedAt = &ts
+		r.byID[sessionID] = s
+	}
+	return nil
+}
+
+// dropUnusedSuccessorsLocked reports whether old's replacement never arrived: nothing issued after
+// it was ever used. Those sessions are revoked so only the new one counts.
+func (r *InMemorySessionRepository) dropUnusedSuccessorsLocked(old, next domain.Session, now time.Time) bool {
+	if !next.RecoverLostRefresh || old.RevokedAt != nil || old.RotatedAt == nil {
+		return false
+	}
+	var unused []string
+	for id, s := range r.byID {
+		if id == old.ID || s.TokenFamilyID != old.TokenFamilyID || s.CreatedAt.Before(*old.RotatedAt) {
+			continue
+		}
+		if s.FirstUsedAt != nil || s.RotatedAt != nil {
+			return false
+		}
+		unused = append(unused, id)
+	}
+	for _, id := range unused {
+		s := r.byID[id]
+		if s.RevokedAt == nil {
+			ts := now.UTC()
+			s.RevokedAt = &ts
+			r.byID[id] = s
+		}
+	}
+	return true
+}
+
 func (r *InMemorySessionRepository) TouchActivity(_ context.Context, sessionID string, now time.Time, idleTimeout time.Duration) (bool, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -215,7 +254,7 @@ func (r *InMemorySessionRepository) Rotate(_ context.Context, oldSessionID strin
 	if !ok {
 		return domain.ErrInvalidToken
 	}
-	if old.Reused(rotatedAt.UTC(), newSession.RotationGrace) {
+	if old.Reused(rotatedAt.UTC(), newSession.RotationGrace) && !r.dropUnusedSuccessorsLocked(old, newSession, rotatedAt) {
 		r.revokeFamilyLocked(old.TokenFamilyID, rotatedAt)
 		return domain.ErrRefreshTokenReused
 	}

@@ -31,9 +31,9 @@ func ButtonReplyAnswer(action string, accepted, arabic bool) string {
 		return "✅ Thank you! Your approval has been sent to the shop and they will go ahead."
 	case ActionQuoteDecline:
 		if arabic {
-			return "تم إرسال ردّك إلى المحل. سيتواصلون معك بخصوص استلام جهازك."
+			return "تم إرسال ردّك إلى المحل. سيتواصلون معك بخصوص الخطوة التالية."
 		}
-		return "Your answer has been sent to the shop. They will contact you about collecting your item."
+		return "Your answer has been sent to the shop. They will contact you about the next step."
 	case ActionCancelRequest:
 		if arabic {
 			return "تم إرسال طلب الإلغاء إلى المحل. سيتواصلون معك للتأكيد."

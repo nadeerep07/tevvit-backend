@@ -411,7 +411,7 @@ func (h Handler) GetWorkOrder(w http.ResponseWriter, r *http.Request) {
 		workOrderDTO:       toWorkOrderDTO(wo, custName),
 		Customer:           custDTO,
 		Category:           catDTO,
-		AssignedTechnician: nil,
+		AssignedTechnician: technicianDTO(wo),
 		Brand:              nullableString(wo.Brand),
 		Model:              nullableString(wo.Model),
 		SerialNumber:       nullableString(wo.SerialNumber),
@@ -489,7 +489,7 @@ func requiredPermissionForAction(action domain.Action) (authdomain.Permission, b
 		return authdomain.PermQuotationsCreate, true
 	case domain.ActionIssueRevisedQuotation:
 		return authdomain.PermQuotationsRevise, true
-	case domain.ActionApproveQuotation, domain.ActionRejectQuotation, domain.ActionPreApprovedAtIntake:
+	case domain.ActionApproveQuotation, domain.ActionRejectQuotation, domain.ActionPreApprovedAtIntake, domain.ActionContinueAgreedPrice:
 		return authdomain.PermQuotationsRecordManualDecision, true
 	case domain.ActionStartService, domain.ActionCompleteService:
 		return authdomain.PermWorkOrdersUpdateServiceProgress, true
@@ -557,6 +557,14 @@ func toWorkOrderDTO(wo domain.WorkOrder, customerName string) workOrderDTO {
 		CreatedAt:            wo.CreatedAt.UTC().Format(time.RFC3339),
 		UpdatedAt:            wo.UpdatedAt.UTC().Format(time.RFC3339),
 	}
+}
+
+// technicianDTO names the technician, or returns nil when nobody is assigned.
+func technicianDTO(wo domain.WorkOrder) any {
+	if wo.AssignedTechnicianID == "" || wo.AssignedTechnicianName == "" {
+		return nil
+	}
+	return map[string]string{"user_id": wo.AssignedTechnicianID, "full_name": wo.AssignedTechnicianName}
 }
 
 func nullableString(s string) *string {

@@ -38,6 +38,8 @@ type SessionRepository interface {
 // while the session remains active and inside its current idle window.
 type SessionActivityRepository interface {
 	TouchActivity(ctx context.Context, sessionID string, now time.Time, idleTimeout time.Duration) (bool, error)
+	// MarkUsed records the first authenticated request of a session.
+	MarkUsed(ctx context.Context, sessionID string, now time.Time) error
 }
 
 // OrganizationStatusChecker resolves the current lifecycle status of an organization
@@ -400,6 +402,17 @@ func (s *Service) issueSession(
 // Refresh validates a refresh token, enforces reuse detection by revoking the entire token family
 // if a rotated or revoked token is replayed, and atomically rotates the session.
 func (s *Service) Refresh(ctx context.Context, rawRefreshToken string) (AuthResult, error) {
+	return s.refresh(ctx, rawRefreshToken, false)
+}
+
+// RefreshSeparate gives an iPhone home screen app its own sign-in. iOS starts it with a copy of the
+// browser's cookies; if both used the same token, the second one would look like a thief. The
+// browser's token stays valid, and the new sign-in keeps the original time limits.
+func (s *Service) RefreshSeparate(ctx context.Context, rawRefreshToken string) (AuthResult, error) {
+	return s.refresh(ctx, rawRefreshToken, true)
+}
+
+func (s *Service) refresh(ctx context.Context, rawRefreshToken string, separate bool) (AuthResult, error) {
 	if strings.TrimSpace(rawRefreshToken) == "" {
 		return AuthResult{}, domain.ErrInvalidToken
 	}
@@ -421,7 +434,13 @@ func (s *Service) Refresh(ctx context.Context, rawRefreshToken string) (AuthResu
 
 	// Reuse detection: a revoked token, or one replaced longer ago than the app's short grace period
 	// (a page reloaded before the new cookie arrived), revokes the entire family.
-	if session.Reused(now, policy.RotationGrace) {
+	separate = separate && policy.PhoneBrowser
+	if separate && (session.RotatedAt != nil || session.RevokedAt != nil) {
+		// An outdated copy: this app signs in again, the browser's sign-in is left alone.
+		return AuthResult{}, domain.ErrInvalidToken
+	}
+	// Rotate decides about a replaced token in phone browsers: its successor may never have arrived.
+	if session.RevokedAt != nil || (!policy.PhoneBrowser && session.Reused(now, policy.RotationGrace)) {
 		_ = s.sessions.RevokeByTokenFamily(ctx, session.TokenFamilyID, now)
 		return AuthResult{}, domain.ErrRefreshTokenReused
 	}
@@ -474,12 +493,24 @@ func (s *Service) Refresh(ctx context.Context, rawRefreshToken string) (AuthResu
 		AbsoluteExpiresAt:    session.AbsoluteExpiresAt,
 		LastActivityAt:       session.LastActivityAt,
 		RotationGrace:        policy.RotationGrace,
+		RecoverLostRefresh:   policy.PhoneBrowser,
 		PolicyIdleTimeout:    policy.IdleTimeout,
 		ExpiresAt:            refreshExpiresAt,
 		CreatedAt:            now,
 	}
 
-	if err := s.sessions.Rotate(ctx, session.ID, now, newSession); err != nil {
+	if separate {
+		if newSession.TokenFamilyID, err = security.NewUUIDv4(); err != nil {
+			return AuthResult{}, err
+		}
+		if err := s.sessions.Create(ctx, newSession); err != nil {
+			return AuthResult{}, err
+		}
+		s.recordAuthAudit(ctx, AuthAuditEntry{
+			ActorUserID: user.ID, ActorEmail: user.Email, ActorAudience: string(session.Audience),
+			Action: "HOME_SCREEN_APP_SIGNED_IN", ResourceType: "session", ResourceID: newSession.ID,
+		})
+	} else if err := s.sessions.Rotate(ctx, session.ID, now, newSession); err != nil {
 		return AuthResult{}, err
 	}
 
@@ -540,11 +571,16 @@ func (s *Service) ValidateSessionActivity(ctx context.Context, sessionID string,
 	if err := session.ExpiryError(now, policy); err != nil {
 		return err
 	}
-	if qualifyingActivity {
-		activityRepo, ok := s.sessions.(SessionActivityRepository)
-		if !ok {
-			return errors.New("session repository does not support activity tracking")
+	activityRepo, ok := s.sessions.(SessionActivityRepository)
+	if !ok {
+		return errors.New("session repository does not support activity tracking")
+	}
+	if session.FirstUsedAt == nil {
+		if err := activityRepo.MarkUsed(ctx, sessionID, now); err != nil {
+			return err
 		}
+	}
+	if qualifyingActivity {
 		touched, err := activityRepo.TouchActivity(ctx, sessionID, now, policy.IdleTimeout)
 		if err != nil {
 			return err

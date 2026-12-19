@@ -136,6 +136,8 @@ func ParseTransitionAction(raw string) (Action, error) {
 		return ActionRejectQuotation, nil
 	case "ISSUE_REVISED_QUOTATION", "REVISE_QUOTATION":
 		return ActionIssueRevisedQuotation, nil
+	case "CONTINUE_AGREED_PRICE":
+		return ActionContinueAgreedPrice, nil
 	case "START_SERVICE":
 		return ActionStartService, nil
 	case "MARK_READY_FOR_COLLECTION", "COMPLETE_SERVICE":
@@ -176,19 +178,21 @@ type WorkOrder struct {
 	CustomerID           string
 	CategoryID           string
 	AssignedTechnicianID string
-	Status               Status
-	PaymentStatus        PaymentStatus
-	WhatsAppMode         WhatsAppMode
-	ItemName             string
-	Brand                string
-	Model                string
-	SerialNumber         string
-	ReportedIssue        string
-	Notes                string
-	CustomFields         map[string]any
-	AgreedAmountMinor    int64
-	PaidAmountMinor      int64
-	CurrencyCode         string
+	// AssignedTechnicianName is filled when a single order is loaded.
+	AssignedTechnicianName string
+	Status                 Status
+	PaymentStatus          PaymentStatus
+	WhatsAppMode           WhatsAppMode
+	ItemName               string
+	Brand                  string
+	Model                  string
+	SerialNumber           string
+	ReportedIssue          string
+	Notes                  string
+	CustomFields           map[string]any
+	AgreedAmountMinor      int64
+	PaidAmountMinor        int64
+	CurrencyCode           string
 	// PromisedOn is the day (YYYY-MM-DD, shop timezone) the item was promised to be ready; empty when none.
 	PromisedOn string
 	Version    int

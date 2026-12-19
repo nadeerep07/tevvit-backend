@@ -345,3 +345,85 @@ func TestPGSessionSecurity_WorkspaceKeepsOwnDeviceSignedIn(t *testing.T) {
 		t.Fatalf("refresh after 8 unused days = %d, want 401", code)
 	}
 }
+
+// The sequence that signed a real iPhone out on 19 December 2026, over HTTP and PostgreSQL.
+func TestPGSessionSecurity_IPhoneHomeScreenApp(t *testing.T) {
+	env, _ := setupPhaseCTestEnv(t, "none", "mock")
+	shop := newShop(t, env, "homescreen")
+	var email string
+	if err := env.db.QueryRowContext(env.ctx, `SELECT u.email FROM platform.users u JOIN platform.organization_memberships m ON m.user_id = u.id WHERE m.organization_id = $1`, shop.orgID).Scan(&email); err != nil {
+		t.Fatal(err)
+	}
+	type jar struct {
+		refresh, csrf *http.Cookie
+		access        string
+	}
+	post := func(app, path, body string, j *jar) (int, jar) {
+		t.Helper()
+		req, _ := http.NewRequestWithContext(env.ctx, http.MethodPost, env.server.URL+path, strings.NewReader(body))
+		req.Header.Set("X-Tevvit-App", app)
+		if j != nil {
+			req.AddCookie(j.refresh)
+			req.AddCookie(j.csrf)
+			req.Header.Set("X-CSRF-Token", j.csrf.Value)
+		}
+		res, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer res.Body.Close()
+		var out struct {
+			Access string `json:"access_token"`
+		}
+		_ = json.NewDecoder(res.Body).Decode(&out)
+		next := jar{access: out.Access}
+		for _, c := range res.Cookies() {
+			if strings.Contains(c.Name, "csrf") {
+				next.csrf = c
+			} else {
+				next.refresh = c
+			}
+		}
+		return res.StatusCode, next
+	}
+	me := func(j jar) int {
+		code, _ := env.doHTTP(http.MethodGet, "/api/v1/me", j.access, "")
+		return code
+	}
+	for _, app := range []string{"shop-web", "owner-admin"} {
+		code, browser := post(app, "/api/v1/auth/login", fmt.Sprintf(`{"email":%q,"password":"PermPass!2026Msg1","audience":"shop","client_type":"web","remember_device":true}`, email), nil)
+		if code != http.StatusOK || me(browser) != http.StatusOK {
+			t.Fatalf("%s sign-in = %d", app, code)
+		}
+		code, home := post(app, "/api/v1/auth/refresh", `{"client_type":"web","separate_session":true}`, &browser)
+		if code != http.StatusOK || me(home) != http.StatusOK {
+			t.Fatalf("%s home screen app = %d", app, code)
+		}
+		if me(browser) != http.StatusOK {
+			t.Fatalf("%s: the browser was signed out by the home screen app", app)
+		}
+		code, browser = post(app, "/api/v1/auth/refresh", `{"client_type":"web"}`, &browser)
+		if code != http.StatusOK || me(browser) != http.StatusOK || me(home) != http.StatusOK {
+			t.Fatalf("%s: back in the browser = %d, browser %d, app %d", app, code, me(browser), me(home))
+		}
+		// The answer to a refresh gets lost; minutes later the phone repeats it.
+		if code, _ := post(app, "/api/v1/auth/refresh", `{"client_type":"web"}`, &home); code != http.StatusOK {
+			t.Fatalf("%s lost refresh = %d", app, code)
+		}
+		if _, err := env.db.ExecContext(env.ctx, `UPDATE platform.sessions SET rotated_at = rotated_at - INTERVAL '5 minutes' WHERE refresh_token_hash = $1`, security.HashRefreshToken(home.refresh.Value)); err != nil {
+			t.Fatal(err)
+		}
+		code, again := post(app, "/api/v1/auth/refresh", `{"client_type":"web"}`, &home)
+		if code != http.StatusOK || me(again) != http.StatusOK {
+			t.Fatalf("%s repeated refresh = %d", app, code)
+		}
+		// With the new one in use, the old token is a replay and ends that sign-in only.
+		if code, _ := post(app, "/api/v1/auth/refresh", `{"client_type":"web"}`, &home); code != http.StatusUnauthorized || me(again) != http.StatusUnauthorized || me(browser) != http.StatusOK {
+			t.Fatalf("%s replay = %d, app %d, browser %d", app, code, me(again), me(browser))
+		}
+	}
+	var audited int
+	if err := env.db.QueryRowContext(env.ctx, `SELECT COUNT(*) FROM platform.audit_logs WHERE action = 'HOME_SCREEN_APP_SIGNED_IN' AND created_at > NOW() - INTERVAL '5 minutes'`).Scan(&audited); err != nil || audited < 2 {
+		t.Fatalf("audit entries = %d (%v)", audited, err)
+	}
+}

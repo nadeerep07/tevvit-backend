@@ -359,6 +359,7 @@ func (s *Service) CreateQuotation(ctx context.Context, organizationID, workOrder
 		prev := updated.Status
 		updated.Status = domain.StatusApprovedWaitingForService
 		updated.AgreedAmountMinor = totalMinor
+		reconcilePaymentStatus(&updated)
 		updated.History = append(updated.History, domain.TransitionRecord{
 			ID:          histID,
 			FromStatus:  &prev,
@@ -498,6 +499,17 @@ func (s *Service) CreateQuotation(ctx context.Context, organizationID, workOrder
 	return q, nil
 }
 
+// reconcilePaymentStatus compares money already received with a newly agreed price.
+func reconcilePaymentStatus(wo *domain.WorkOrder) {
+	switch {
+	case wo.PaidAmountMinor <= 0:
+	case wo.PaidAmountMinor >= wo.AgreedAmountMinor:
+		wo.PaymentStatus = domain.PaymentPaid
+	default:
+		wo.PaymentStatus = domain.PaymentPartiallyPaid
+	}
+}
+
 // RecordQuotationResponse records an authoritative customer approval or rejection for an open quotation version.
 // Stale, superseded, expired, or already-decided quotations are rejected with ErrQuotationNotDecidable (409 Conflict).
 func (s *Service) RecordQuotationResponse(ctx context.Context, organizationID, quotationID string, in RecordQuotationResponseInput) (domain.QuotationResponseRecord, error) {
@@ -606,14 +618,7 @@ func (s *Service) RecordQuotationResponse(ctx context.Context, organizationID, q
 	if decision == domain.QuotationDecisionApproved {
 		updatedWO.AgreedAmountMinor = q.TotalMinor
 		updatedWO.CurrencyCode = q.CurrencyCode
-		// Reconcile payment status if a partial payment was already collected.
-		if updatedWO.PaidAmountMinor > 0 {
-			if updatedWO.PaidAmountMinor >= updatedWO.AgreedAmountMinor {
-				updatedWO.PaymentStatus = domain.PaymentPaid
-			} else {
-				updatedWO.PaymentStatus = domain.PaymentPartiallyPaid
-			}
-		}
+		reconcilePaymentStatus(&updatedWO)
 	}
 	updatedWO.History = append(updatedWO.History, domain.TransitionRecord{
 		ID:          histID,

@@ -153,6 +153,11 @@ func TestService_RefreshRotationAndReuseDetectionRevokesFamily(t *testing.T) {
 		t.Fatal("expected refresh token rotation to create a new session ID")
 	}
 
+	// The new session is in use, so the old token cannot be a refresh whose answer got lost.
+	if err := svc.ValidateSession(ctx, refreshRes.Identity.SessionID); err != nil {
+		t.Fatalf("ValidateSession(): %v", err)
+	}
+
 	// Step 3: Attacker replays already-rotated refreshToken1 -> MUST detect reuse and revoke entire family!
 	now = now.Add(1 * time.Minute)
 	_, err = svc.Refresh(ctx, refreshToken1)
@@ -176,7 +181,7 @@ func TestService_ConcurrentRefreshCannotKeepReplayedFamilyAlive(t *testing.T) {
 	now := time.Date(2026, 12, 11, 10, 0, 0, 0, time.UTC)
 	svc, users, _, hasher, _ := newTestAuthService(t, &now)
 	seedTestUser(t, users, hasher, "u-concurrent", "concurrent@shop.test", "StrongPass!123", true, false, "org-1", domain.RoleTechnician)
-	login, err := svc.Login(context.Background(), LoginInput{Email: "concurrent@shop.test", Password: "StrongPass!123", SessionPolicyKey: domain.SessionPolicyOwner})
+	login, err := svc.Login(context.Background(), LoginInput{Email: "concurrent@shop.test", Password: "StrongPass!123", SessionPolicyKey: domain.SessionPolicyMobile})
 	if err != nil {
 		t.Fatalf("Login(): %v", err)
 	}
@@ -440,6 +445,112 @@ func TestService_WorkspaceAcceptsAQuickDoubleRefreshOnly(t *testing.T) {
 			if _, err := svc.Refresh(ctx, token); !errors.Is(err, domain.ErrRefreshTokenReused) {
 				t.Fatalf("refresh after sign-out = %v, want ErrRefreshTokenReused", err)
 			}
+		}
+	})
+}
+
+func TestService_PhoneBrowserSessions(t *testing.T) {
+	ctx := context.Background()
+	setup := func(t *testing.T, key domain.SessionPolicyKey) (*Service, *time.Time, AuthResult) {
+		now := time.Date(2026, 12, 19, 15, 0, 0, 0, time.UTC)
+		svc, users, _, hasher, _ := newTestAuthService(t, &now)
+		seedTestUser(t, users, hasher, "u-1", "tech@shop.test", "StrongPass!123", true, false, "org-1", domain.RoleOwner)
+		login, err := svc.Login(ctx, LoginInput{Email: "tech@shop.test", Password: "StrongPass!123", SessionPolicyKey: key})
+		if err != nil {
+			t.Fatalf("Login(): %v", err)
+		}
+		if err := svc.ValidateSession(ctx, login.Identity.SessionID); err != nil {
+			t.Fatal(err)
+		}
+		return svc, &now, login
+	}
+	use := func(t *testing.T, svc *Service, r AuthResult) {
+		t.Helper()
+		if err := svc.ValidateSession(ctx, r.Identity.SessionID); err != nil {
+			t.Fatalf("session should be valid: %v", err)
+		}
+	}
+
+	for _, key := range []domain.SessionPolicyKey{domain.SessionPolicyWorkspaceDevice, domain.SessionPolicyWorkspace, domain.SessionPolicyOwner} {
+		// The exact sequence from a real iPhone on 19 December 2026: sign in with the browser, open the
+		// new home screen app a minute later, go back to the browser after three more.
+		t.Run("home screen app and browser stay signed in: "+string(key), func(t *testing.T) {
+			svc, now, browser := setup(t, key)
+			*now = now.Add(time.Minute)
+			app, err := svc.RefreshSeparate(ctx, browser.RefreshToken)
+			if err != nil {
+				t.Fatalf("home screen app: %v", err)
+			}
+			use(t, svc, app)
+			*now = now.Add(3 * time.Minute)
+			use(t, svc, browser)
+			browser, err = svc.Refresh(ctx, browser.RefreshToken)
+			if err != nil {
+				t.Fatalf("browser refresh: %v", err)
+			}
+			if app, err = svc.Refresh(ctx, app.RefreshToken); err != nil {
+				t.Fatalf("app refresh: %v", err)
+			}
+			use(t, svc, browser)
+			use(t, svc, app)
+			if app.SessionExpiresAt != browser.SessionExpiresAt {
+				t.Fatal("the app's sign-in must not outlive the original one")
+			}
+			// Signing out of one leaves the other.
+			if err := svc.Logout(ctx, browser.Identity.SessionID); err != nil {
+				t.Fatal(err)
+			}
+			use(t, svc, app)
+		})
+
+		t.Run("a refresh whose answer got lost is repeated: "+string(key), func(t *testing.T) {
+			svc, now, login := setup(t, key)
+			lost, err := svc.Refresh(ctx, login.RefreshToken)
+			if err != nil {
+				t.Fatal(err)
+			}
+			*now = now.Add(5 * time.Minute)
+			again, err := svc.Refresh(ctx, login.RefreshToken)
+			if err != nil {
+				t.Fatalf("repeat after 5 minutes: %v", err)
+			}
+			use(t, svc, again)
+			if err := svc.ValidateSession(ctx, lost.Identity.SessionID); err == nil {
+				t.Fatal("the lost session must no longer work")
+			}
+			// Now the successor is in use, so the old token is a replay.
+			*now = now.Add(time.Minute)
+			if _, err := svc.Refresh(ctx, login.RefreshToken); !errors.Is(err, domain.ErrRefreshTokenReused) {
+				t.Fatalf("replay = %v, want ErrRefreshTokenReused", err)
+			}
+			if err := svc.ValidateSession(ctx, again.Identity.SessionID); err == nil {
+				t.Fatal("a replay must end the sign-in")
+			}
+		})
+	}
+
+	t.Run("an outdated copy does not disturb the browser", func(t *testing.T) {
+		svc, now, login := setup(t, domain.SessionPolicyWorkspaceDevice)
+		browser, err := svc.Refresh(ctx, login.RefreshToken)
+		if err != nil {
+			t.Fatal(err)
+		}
+		use(t, svc, browser)
+		*now = now.Add(time.Hour)
+		if _, err := svc.RefreshSeparate(ctx, login.RefreshToken); !errors.Is(err, domain.ErrInvalidToken) {
+			t.Fatalf("outdated copy = %v, want ErrInvalidToken", err)
+		}
+		use(t, svc, browser)
+	})
+
+	t.Run("mobile and HQ rules stay strict", func(t *testing.T) {
+		svc, now, login := setup(t, domain.SessionPolicyMobile)
+		if _, err := svc.RefreshSeparate(ctx, login.RefreshToken); err != nil {
+			t.Fatal(err)
+		}
+		*now = now.Add(time.Second)
+		if _, err := svc.Refresh(ctx, login.RefreshToken); !errors.Is(err, domain.ErrRefreshTokenReused) {
+			t.Fatalf("second use = %v, want ErrRefreshTokenReused", err)
 		}
 	})
 }

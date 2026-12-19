@@ -105,6 +105,29 @@ func (h Handler) RetryNotification(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, toNotificationDTO(updated))
 }
 
+// DismissNotification handles POST /api/v1/organization/notifications/{id}/dismiss.
+func (h Handler) DismissNotification(w http.ResponseWriter, r *http.Request) {
+	h.dismiss(w, r, strings.TrimSpace(r.PathValue("id")))
+}
+
+// DismissFailedNotifications handles POST /api/v1/organization/notifications/dismiss-failed.
+func (h Handler) DismissFailedNotifications(w http.ResponseWriter, r *http.Request) {
+	h.dismiss(w, r, "")
+}
+
+func (h Handler) dismiss(w http.ResponseWriter, r *http.Request, notificationID string) {
+	id, ok := requireShopIdentity(w, r)
+	if !ok {
+		return
+	}
+	n, err := h.Service.DismissFailed(r.Context(), id.ActiveOrganizationID, notificationID, id.UserID)
+	if err != nil {
+		writeNotificationError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]int{"dismissed": n})
+}
+
 func requireShopIdentity(w http.ResponseWriter, r *http.Request) (authdomain.Identity, bool) {
 	id, ok := authtransport.IdentityFromContext(r.Context())
 	if !ok {

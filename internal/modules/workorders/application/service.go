@@ -621,6 +621,16 @@ func (s *Service) ExecuteTransition(ctx context.Context, organizationID, workOrd
 		return domain.WorkOrder{}, domain.ErrInvalidTransition
 	}
 
+	if action == domain.ActionContinueAgreedPrice {
+		agreed, err := s.hasApprovedQuotation(ctx, orgID, woID)
+		if err != nil {
+			return domain.WorkOrder{}, err
+		}
+		if !agreed {
+			return domain.WorkOrder{}, fmt.Errorf("%w: the customer has not approved an earlier price", domain.ErrInvalidTransition)
+		}
+	}
+
 	reason := strings.TrimSpace(in.Reason)
 	if action == domain.ActionCancel && reason == "" {
 		return domain.WorkOrder{}, fmt.Errorf("%w: cancellation reason is required", domain.ErrInvalidWorkOrder)
@@ -666,6 +676,21 @@ func (s *Service) ExecuteTransition(ctx context.Context, organizationID, workOrd
 	}
 	s.emitStatusChange(ctx, orgID, prevStatus, updated, strings.TrimSpace(in.ActorUserID))
 	return updated, nil
+}
+
+// hasApprovedQuotation reports whether an approved price still stands. Declining a later price
+// leaves the earlier approval untouched.
+func (s *Service) hasApprovedQuotation(ctx context.Context, orgID, workOrderID string) (bool, error) {
+	quotations, err := s.quotations.ListByWorkOrder(ctx, orgID, workOrderID)
+	if err != nil {
+		return false, err
+	}
+	for _, q := range quotations {
+		if q.Status == domain.QuotationStatusApproved {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // GetCustomerSummary exposes optional customer name resolution for list views.

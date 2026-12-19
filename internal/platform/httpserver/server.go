@@ -348,6 +348,8 @@ func NewRouterWithDeps(deps Dependencies) http.Handler {
 	mux.Handle("POST /api/v1/organization/messages/{id}/send", msgWrite(notifHandler.SendMessage))
 	mux.Handle("POST /api/v1/organization/messages/{id}/skip", msgWrite(notifHandler.SkipMessage))
 	mux.Handle("GET /api/v1/organization/notifications", authenticate(requireShopActive(http.HandlerFunc(notifHandler.ListNotifications))))
+	mux.Handle("POST /api/v1/organization/notifications/dismiss-failed", authenticate(requireCSRF(requireShopActive(http.HandlerFunc(notifHandler.DismissFailedNotifications)))))
+	mux.Handle("POST /api/v1/organization/notifications/{id}/dismiss", authenticate(requireCSRF(requireShopActive(http.HandlerFunc(notifHandler.DismissNotification)))))
 	mux.Handle("POST /api/v1/organization/notifications/{id}/retry", authenticate(requireCSRF(requireShopActive(http.HandlerFunc(notifHandler.RetryNotification)))))
 
 	// Authenticated Shop Service Categories endpoints

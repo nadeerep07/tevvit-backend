@@ -687,7 +687,6 @@ type WorkOrderRepo struct {
 	mu           sync.RWMutex
 	createIdem   map[string]string
 	transactIdem map[string]wodomain.WorkOrder
-	historyCache map[string][]wodomain.TransitionRecord
 }
 
 // NewWorkOrderRepo constructs a PostgreSQL-backed tenant-scoped WorkOrderRepo.
@@ -697,7 +696,6 @@ func NewWorkOrderRepo(starter tenant.TxStarter, schemaLookup func(ctx context.Co
 		schemaLookup: schemaLookup,
 		createIdem:   make(map[string]string),
 		transactIdem: make(map[string]wodomain.WorkOrder),
-		historyCache: make(map[string][]wodomain.TransitionRecord),
 	}
 }
 
@@ -736,7 +734,7 @@ func (r *WorkOrderRepo) Create(ctx context.Context, organizationID string, wo wo
 		return fmt.Errorf("marshal work order custom_fields: %w", err)
 	}
 	err = withTenantTx(ctx, r.starter, r.schemaLookup, organizationID, func(ctx context.Context, tx tenant.Tx) error {
-		return tx.Exec(ctx, `
+		if err := tx.Exec(ctx, `
 			INSERT INTO work_orders (
 				id, reference_id, customer_id, category_id, assigned_technician_id,
 				status, payment_status, whatsapp_mode,
@@ -773,12 +771,14 @@ func (r *WorkOrderRepo) Create(ctx context.Context, organizationID string, wo wo
 			wo.CreatedAt.UTC(),
 			wo.UpdatedAt.UTC(),
 			wo.PromisedOn,
-		)
+		); err != nil {
+			return err
+		}
+		return saveHistory(ctx, tx, wo)
 	})
 	if err != nil {
 		return fmt.Errorf("insert work order: %w", err)
 	}
-	r.cacheHistory(organizationID, wo.ID, wo.History)
 	return nil
 }
 
@@ -802,7 +802,15 @@ func (r *WorkOrderRepo) GetByID(ctx context.Context, organizationID, workOrderID
 		if err != nil {
 			return fmt.Errorf("get work order by id: %w", err)
 		}
-		wo.History = r.getCachedHistory(organizationID, wo.ID)
+		if wo.AssignedTechnicianID != "" {
+			err := tx.QueryRow(ctx, `SELECT full_name FROM platform.users WHERE id = $1`, wo.AssignedTechnicianID).Scan(&wo.AssignedTechnicianName)
+			if err != nil && !isNoRows(err) {
+				return fmt.Errorf("load technician name: %w", err)
+			}
+		}
+		if wo.History, err = loadHistory(ctx, tx, wo.ID); err != nil {
+			return err
+		}
 		out = &wo
 		return nil
 	})
@@ -875,12 +883,11 @@ func (r *WorkOrderRepo) UpdateWithVersion(ctx context.Context, organizationID st
 		if err != nil {
 			return fmt.Errorf("update work order with version: %w", err)
 		}
-		return nil
+		return saveHistory(ctx, tx, wo)
 	})
 	if err != nil {
 		return err
 	}
-	r.cacheHistory(organizationID, wo.ID, wo.History)
 	return nil
 }
 
@@ -982,7 +989,6 @@ func (r *WorkOrderRepo) List(ctx context.Context, organizationID string, filter 
 			if err != nil {
 				return fmt.Errorf("scan work order: %w", err)
 			}
-			wo.History = r.getCachedHistory(organizationID, wo.ID)
 			items = append(items, wo)
 		}
 		if err := rows.Err(); err != nil {
@@ -1038,27 +1044,58 @@ func (r *WorkOrderRepo) SaveTransitionIdempotency(_ context.Context, organizatio
 	return nil
 }
 
-func (r *WorkOrderRepo) cacheHistory(organizationID, workOrderID string, history []wodomain.TransitionRecord) {
-	if len(history) == 0 {
-		return
+// saveHistory stores the order's status changes in the same transaction as the change itself.
+// Entries that are already stored are left alone.
+func saveHistory(ctx context.Context, tx tenant.Tx, wo wodomain.WorkOrder) error {
+	for _, h := range wo.History {
+		from := ""
+		if h.FromStatus != nil {
+			from = string(*h.FromStatus)
+		}
+		actorType := string(h.ActorType)
+		if actorType == "" {
+			actorType = string(wodomain.ActorTypeStaff)
+		}
+		if err := tx.Exec(ctx, `
+			INSERT INTO work_order_history (id, work_order_id, from_status, to_status, action, actor_user_id, actor_type, reason, notes, created_at)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+			ON CONFLICT (id) DO NOTHING`,
+			h.ID, wo.ID, tenantNullString(from), string(h.ToStatus), string(h.Action), nullableUUID(h.ActorUserID),
+			actorType, h.Reason, h.Notes, h.CreatedAt.UTC(),
+		); err != nil {
+			return fmt.Errorf("save work order history: %w", err)
+		}
 	}
-	cp := make([]wodomain.TransitionRecord, len(history))
-	copy(cp, history)
-	r.mu.Lock()
-	r.historyCache[organizationID+"|"+workOrderID] = cp
-	r.mu.Unlock()
+	return nil
 }
 
-func (r *WorkOrderRepo) getCachedHistory(organizationID, workOrderID string) []wodomain.TransitionRecord {
-	r.mu.RLock()
-	hist := r.historyCache[organizationID+"|"+workOrderID]
-	r.mu.RUnlock()
-	if len(hist) == 0 {
+func loadHistory(ctx context.Context, tx tenant.Tx, workOrderID string) ([]wodomain.TransitionRecord, error) {
+	var out []wodomain.TransitionRecord
+	err := queryRows(ctx, tx, func(row tenant.Row) error {
+		var (
+			h                  wodomain.TransitionRecord
+			from               string
+			to, action, atType string
+		)
+		if err := row.Scan(&h.ID, &from, &to, &action, &h.ActorUserID, &h.ActorName, &atType, &h.Reason, &h.Notes, &h.CreatedAt); err != nil {
+			return err
+		}
+		if from != "" {
+			st := wodomain.Status(from)
+			h.FromStatus = &st
+		}
+		h.ToStatus, h.Action, h.ActorType = wodomain.Status(to), wodomain.Action(action), wodomain.ActorType(atType)
+		out = append(out, h)
 		return nil
+	}, `
+		SELECT h.id::text, COALESCE(h.from_status, ''), h.to_status, h.action, COALESCE(h.actor_user_id::text, ''),
+			COALESCE(u.full_name, ''), h.actor_type, h.reason, h.notes, h.created_at
+		FROM work_order_history h LEFT JOIN platform.users u ON u.id = h.actor_user_id
+		WHERE h.work_order_id = $1 ORDER BY h.created_at, h.seq`, workOrderID)
+	if err != nil {
+		return nil, fmt.Errorf("load work order history: %w", err)
 	}
-	cp := make([]wodomain.TransitionRecord, len(hist))
-	copy(cp, hist)
-	return cp
+	return out, nil
 }
 
 func scanWorkOrderRow(row tenant.Row, organizationID string) (wodomain.WorkOrder, error) {
@@ -1280,6 +1317,10 @@ func NewQuotationRepo(starter tenant.TxStarter, schemaLookup func(ctx context.Co
 }
 
 func (r *QuotationRepo) Create(ctx context.Context, organizationID string, q wodomain.Quotation) error {
+	lines, err := encodeQuotationLines(q.LineItems)
+	if err != nil {
+		return err
+	}
 	return withTenantTx(ctx, r.starter, r.schemaLookup, organizationID, func(ctx context.Context, tx tenant.Tx) error {
 		version := q.Version
 		if version <= 0 {
@@ -1320,13 +1361,13 @@ func (r *QuotationRepo) Create(ctx context.Context, organizationID string, q wod
 				service_charge_minor, parts_charge_minor, discount_minor, tax_minor, total_minor,
 				currency_code, diagnosis, notes, expires_at,
 				decision_source, decided_by, decided_at,
-				created_by, created_at
+				created_by, created_at, line_items
 			) VALUES (
 				$1, $2, $3, $4,
 				$5, $6, $7, $8, $9,
 				$10, $11, $12, $13,
 				$14, $15, $16,
-				$17, $18
+				$17, $18, $19::jsonb
 			)
 		`,
 			q.ID,
@@ -1347,6 +1388,7 @@ func (r *QuotationRepo) Create(ctx context.Context, organizationID string, q wod
 			decidedAt,
 			uuidOrZero(q.CreatedBy),
 			q.CreatedAt.UTC(),
+			lines,
 		)
 		if err != nil {
 			return fmt.Errorf("insert quotation: %w", err)
@@ -1363,7 +1405,7 @@ func (r *QuotationRepo) GetByID(ctx context.Context, organizationID, quotationID
 				service_charge_minor, parts_charge_minor, discount_minor, tax_minor, total_minor,
 				currency_code, diagnosis, notes, expires_at,
 				decision_source, decided_by::text, decided_at,
-				created_by::text, created_at
+				created_by::text, created_at, line_items
 			FROM quotations
 			WHERE id = $1
 		`, quotationID), organizationID)
@@ -1433,6 +1475,14 @@ func (r *QuotationRepo) Update(ctx context.Context, organizationID string, q wod
 		if err != nil {
 			return fmt.Errorf("update quotation: %w", err)
 		}
+		if q.Status == wodomain.QuotationStatusApproved {
+			// Only one approved price counts: the one the customer agreed to last.
+			if err := tx.Exec(ctx, `
+				UPDATE quotations SET status = 'SUPERSEDED'
+				WHERE work_order_id = $1 AND id <> $2 AND status = 'APPROVED'`, q.WorkOrderID, q.ID); err != nil {
+				return fmt.Errorf("supersede earlier approved quotation: %w", err)
+			}
+		}
 		return nil
 	})
 }
@@ -1445,7 +1495,7 @@ func (r *QuotationRepo) ListByWorkOrder(ctx context.Context, organizationID, wor
 				service_charge_minor, parts_charge_minor, discount_minor, tax_minor, total_minor,
 				currency_code, diagnosis, notes, expires_at,
 				decision_source, decided_by::text, decided_at,
-				created_by::text, created_at
+				created_by::text, created_at, line_items
 			FROM quotations
 			WHERE work_order_id = $1
 			ORDER BY version ASC
@@ -1543,6 +1593,42 @@ func (r *QuotationRepo) SaveResponseIdempotency(_ context.Context, organizationI
 	return nil
 }
 
+// quotationLine is how one line of a quotation is stored.
+type quotationLine struct {
+	ID             string `json:"id"`
+	Description    string `json:"description"`
+	Quantity       int    `json:"quantity"`
+	UnitPriceMinor int64  `json:"unit_price_minor"`
+	LineTotalMinor int64  `json:"line_total_minor"`
+}
+
+func encodeQuotationLines(items []wodomain.QuotationLineItem) (string, error) {
+	out := make([]quotationLine, 0, len(items))
+	for _, it := range items {
+		out = append(out, quotationLine{it.ID, it.Description, it.Quantity, it.UnitPriceMinor, it.LineTotalMinor})
+	}
+	b, err := json.Marshal(out)
+	if err != nil {
+		return "", fmt.Errorf("encode quotation lines: %w", err)
+	}
+	return string(b), nil
+}
+
+func decodeQuotationLines(raw []byte, currency string) ([]wodomain.QuotationLineItem, error) {
+	var stored []quotationLine
+	if err := json.Unmarshal(raw, &stored); err != nil {
+		return nil, fmt.Errorf("decode quotation lines: %w", err)
+	}
+	out := make([]wodomain.QuotationLineItem, 0, len(stored))
+	for _, l := range stored {
+		out = append(out, wodomain.QuotationLineItem{
+			ID: l.ID, Description: l.Description, Quantity: l.Quantity,
+			UnitPriceMinor: l.UnitPriceMinor, LineTotalMinor: l.LineTotalMinor, CurrencyCode: currency,
+		})
+	}
+	return out, nil
+}
+
 func scanQuotationRow(row tenant.Row, organizationID string) (wodomain.Quotation, error) {
 	var (
 		q              wodomain.Quotation
@@ -1553,6 +1639,7 @@ func scanQuotationRow(row tenant.Row, organizationID string) (wodomain.Quotation
 		decisionSource sql.NullString
 		decidedBy      sql.NullString
 		decidedAt      sql.NullTime
+		lines          []byte
 	)
 	if err := row.Scan(
 		&q.ID,
@@ -1573,13 +1660,19 @@ func scanQuotationRow(row tenant.Row, organizationID string) (wodomain.Quotation
 		&decidedAt,
 		&q.CreatedBy,
 		&q.CreatedAt,
+		&lines,
 	); err != nil {
 		return wodomain.Quotation{}, err
 	}
 	q.OrganizationID = organizationID
 	q.Status = wodomain.QuotationStatus(status)
-	q.SubtotalMinor = q.ServiceChargeMinor + q.PartsChargeMinor
+	// The total is the stored truth; the subtotal follows from it.
+	q.SubtotalMinor = q.TotalMinor - q.TaxMinor + q.DiscountMinor
 	q.CurrencyCode = strings.TrimSpace(currencyCode)
+	var err error
+	if q.LineItems, err = decodeQuotationLines(lines, q.CurrencyCode); err != nil {
+		return wodomain.Quotation{}, err
+	}
 	q.Notes = notes.String
 	if expiresAt.Valid {
 		t := expiresAt.Time.UTC()

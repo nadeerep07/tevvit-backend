@@ -34,12 +34,14 @@ const (
 	ActionApproveQuotation      Action = "approve_quotation"
 	ActionRejectQuotation       Action = "reject_quotation"
 	ActionIssueRevisedQuotation Action = "issue_revised_quotation"
-	ActionStartService          Action = "start_service"
-	ActionCompleteService       Action = "complete_service"
-	ActionPrepareReturn         Action = "prepare_return"
-	ActionConfirmHandover       Action = "confirm_handover"
-	ActionCloseOrder            Action = "close_order"
-	ActionCancel                Action = "cancel"
+	// ActionContinueAgreedPrice goes on with the earlier approved price after a later one was declined.
+	ActionContinueAgreedPrice Action = "continue_agreed_price"
+	ActionStartService        Action = "start_service"
+	ActionCompleteService     Action = "complete_service"
+	ActionPrepareReturn       Action = "prepare_return"
+	ActionConfirmHandover     Action = "confirm_handover"
+	ActionCloseOrder          Action = "close_order"
+	ActionCancel              Action = "cancel"
 )
 
 // ErrInvalidTransition is returned whenever a requested transition violates the Work Order state machine.
@@ -64,6 +66,7 @@ var allowedTransitions = map[transitionKey]Status{
 	{StatusAwaitingCustomerApproval, ActionCancel}:                 StatusCancelled,
 	{StatusCustomerRejected, ActionPrepareReturn}:                  StatusReturnPending,
 	{StatusCustomerRejected, ActionIssueRevisedQuotation}:          StatusAwaitingCustomerApproval,
+	{StatusCustomerRejected, ActionContinueAgreedPrice}:            StatusApprovedWaitingForService,
 	{StatusApprovedWaitingForService, ActionStartService}:          StatusServiceInProgress,
 	{StatusApprovedWaitingForService, ActionIssueRevisedQuotation}: StatusAwaitingCustomerApproval,
 	{StatusApprovedWaitingForService, ActionCancel}:                StatusCancelled,

@@ -780,6 +780,31 @@ func (r *OutboxRepo) RetryByID(ctx context.Context, organizationID, notification
 	return out, nil
 }
 
+// DismissFailed marks failed messages as skipped by staff: one, or all when notificationID is empty.
+func (r *OutboxRepo) DismissFailed(ctx context.Context, organizationID, notificationID, actorUserID string, now time.Time) (int, error) {
+	if notificationID != "" && !uuidRegex.MatchString(notificationID) {
+		return 0, notifdomain.ErrNotificationNotFound
+	}
+	count := 0
+	err := withTenantTx(ctx, r.starter, r.schemaLookup, organizationID, func(ctx context.Context, tx tenant.Tx) error {
+		return tx.QueryRow(ctx, `
+			WITH dismissed AS (
+				UPDATE notification_outbox
+				SET status = 'SKIPPED', reviewed_by = $2, reviewed_at = $3, updated_at = $3,
+					payload_json = jsonb_set(payload_json, '{status}', '"SKIPPED"')
+				WHERE status IN ('FAILED', 'DEAD_LETTER') AND ($1::text = '' OR id::text = $1::text)
+				RETURNING 1
+			) SELECT COUNT(*) FROM dismissed`, strings.ToLower(notificationID), nullableUUID(actorUserID), now.UTC()).Scan(&count)
+	})
+	if err != nil {
+		return 0, fmt.Errorf("dismiss failed notifications: %w", err)
+	}
+	if notificationID != "" && count == 0 {
+		return 0, notifdomain.ErrNotificationNotFound
+	}
+	return count, nil
+}
+
 func scanNotificationFeedItem(row tenant.Row) (notifdomain.NotificationFeedItem, error) {
 	var (
 		item        notifdomain.NotificationFeedItem

@@ -160,6 +160,14 @@ func (r *InMemoryQuotationRepository) Update(_ context.Context, organizationID s
 		return domain.ErrQuotationNotFound
 	}
 	orgMap[q.ID] = cloneQuotation(q)
+	if q.Status == domain.QuotationStatusApproved {
+		for id, other := range orgMap {
+			if id != q.ID && other.WorkOrderID == q.WorkOrderID && other.Status == domain.QuotationStatusApproved {
+				other.Status = domain.QuotationStatusSuperseded
+				orgMap[id] = other
+			}
+		}
+	}
 	return nil
 }
 

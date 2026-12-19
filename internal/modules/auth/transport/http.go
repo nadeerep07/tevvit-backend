@@ -34,6 +34,8 @@ type refreshRequest struct {
 	RefreshToken string          `json:"refresh_token"`
 	Audience     domain.Audience `json:"audience,omitempty"`
 	ClientType   string          `json:"client_type,omitempty"`
+	// SeparateSession is sent by an iPhone home screen app on its first start.
+	SeparateSession bool `json:"separate_session,omitempty"`
 }
 
 type changePasswordRequest struct {
@@ -237,7 +239,11 @@ func (h Handler) Refresh(w http.ResponseWriter, r *http.Request) {
 		usedCookie = true
 	}
 
-	res, err := h.Service.Refresh(r.Context(), rawToken)
+	refresh := h.Service.Refresh
+	if req.SeparateSession {
+		refresh = h.Service.RefreshSeparate
+	}
+	res, err := refresh(r.Context(), rawToken)
 	if err != nil {
 		if errors.Is(err, domain.ErrRefreshTokenReused) || errors.Is(err, domain.ErrSessionIdleExpired) || errors.Is(err, domain.ErrSessionAbsoluteExpired) || errors.Is(err, domain.ErrTokenExpired) {
 			h.clearAuthCookies(w, scopedRefreshCookie, scopedCSRFCookie)

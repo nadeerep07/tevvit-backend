@@ -26,6 +26,10 @@ type SessionPolicy struct {
 	// RotationGrace accepts a refresh token again for this long after it was replaced, so a page
 	// reloaded twice quickly stays signed in. Zero treats every second use as a stolen token.
 	RotationGrace time.Duration
+	// PhoneBrowser marks web apps people use in a phone browser or from the home screen. There a
+	// refresh may lose its answer when the signal drops, and an iPhone starts a home screen app with
+	// a copy of the browser's cookies. Both are handled instead of being treated as a stolen token.
+	PhoneBrowser bool
 }
 
 // SessionPolicies holds the application-specific session limits.
@@ -35,9 +39,9 @@ type SessionPolicies map[SessionPolicyKey]SessionPolicy
 func DefaultSessionPolicies() SessionPolicies {
 	return SessionPolicies{
 		SessionPolicyHQ:              {AccessTokenTTL: 5 * time.Minute, IdleTimeout: 10 * time.Minute, AbsoluteTimeout: 4 * time.Hour},
-		SessionPolicyOwner:           {AccessTokenTTL: 10 * time.Minute, IdleTimeout: 15 * time.Minute, AbsoluteTimeout: 8 * time.Hour},
-		SessionPolicyWorkspace:       {AccessTokenTTL: 15 * time.Minute, IdleTimeout: 2 * time.Hour, AbsoluteTimeout: 12 * time.Hour, RotationGrace: 10 * time.Second},
-		SessionPolicyWorkspaceDevice: {AccessTokenTTL: 15 * time.Minute, IdleTimeout: 7 * 24 * time.Hour, AbsoluteTimeout: 30 * 24 * time.Hour, RotationGrace: 10 * time.Second},
+		SessionPolicyOwner:           {AccessTokenTTL: 10 * time.Minute, IdleTimeout: 15 * time.Minute, AbsoluteTimeout: 8 * time.Hour, PhoneBrowser: true},
+		SessionPolicyWorkspace:       {AccessTokenTTL: 15 * time.Minute, IdleTimeout: 2 * time.Hour, AbsoluteTimeout: 12 * time.Hour, RotationGrace: 10 * time.Second, PhoneBrowser: true},
+		SessionPolicyWorkspaceDevice: {AccessTokenTTL: 15 * time.Minute, IdleTimeout: 7 * 24 * time.Hour, AbsoluteTimeout: 30 * 24 * time.Hour, RotationGrace: 10 * time.Second, PhoneBrowser: true},
 		SessionPolicyMobile:          {AccessTokenTTL: 15 * time.Minute, IdleTimeout: 30 * time.Minute, AbsoluteTimeout: 12 * time.Hour},
 	}
 }

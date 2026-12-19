@@ -13,6 +13,8 @@ import (
 type NotificationRepository interface {
 	ListByOrganization(ctx context.Context, organizationID, statusFilter string, limit int) (domain.NotificationFeedResult, error)
 	RetryByID(ctx context.Context, organizationID, notificationID string, now time.Time) (domain.NotificationFeedItem, error)
+	// DismissFailed takes failed messages off the list: one, or all when notificationID is empty.
+	DismissFailed(ctx context.Context, organizationID, notificationID, actorUserID string, now time.Time) (int, error)
 }
 
 // Service exposes tenant notification feed listing and idempotent retry operations.
@@ -67,6 +69,16 @@ func (s *Service) RetryNotification(ctx context.Context, organizationID, notific
 	return s.repo.RetryByID(ctx, orgID, notifID, s.now().UTC())
 }
 
+// DismissFailed takes failed messages off the staff's list without sending them: one, or all when
+// notificationID is empty. Returns how many were dismissed.
+func (s *Service) DismissFailed(ctx context.Context, organizationID, notificationID, actorUserID string) (int, error) {
+	orgID := strings.TrimSpace(organizationID)
+	if orgID == "" {
+		return 0, domain.ErrNotificationNotFound
+	}
+	return s.repo.DismissFailed(ctx, orgID, strings.TrimSpace(notificationID), actorUserID, s.now().UTC())
+}
+
 // InMemoryNotificationRepository provides in-memory parity for tenant notifications feed & retry.
 type InMemoryNotificationRepository struct {
 	mu    sync.RWMutex
@@ -119,6 +131,27 @@ func (r *InMemoryNotificationRepository) ListByOrganization(_ context.Context, o
 		}
 	}
 	return res, nil
+}
+
+// DismissFailed implements NotificationRepository.
+func (r *InMemoryNotificationRepository) DismissFailed(_ context.Context, organizationID, notificationID, _ string, now time.Time) (int, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	n := 0
+	for key, item := range r.items {
+		if !strings.HasPrefix(key, organizationID+"|") || (notificationID != "" && item.ID != notificationID) {
+			continue
+		}
+		if item.Status == "FAILED" || item.Status == "DEAD_LETTER" {
+			item.Status, item.UpdatedAt = "SKIPPED", now
+			r.items[key] = item
+			n++
+		}
+	}
+	if notificationID != "" && n == 0 {
+		return 0, domain.ErrNotificationNotFound
+	}
+	return n, nil
 }
 
 func (r *InMemoryNotificationRepository) RetryByID(_ context.Context, organizationID, notificationID string, now time.Time) (domain.NotificationFeedItem, error) {

@@ -356,6 +356,48 @@ paths:
         '403':
           $ref: '#/components/responses/Error'
 
+  /api/v1/organization/notifications/dismiss-failed:
+    post:
+      tags: [Organizations]
+      operationId: dismissFailedNotifications
+      summary: Take all failed messages off the list without sending them
+      responses:
+        '200':
+          description: How many messages were taken off the list
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [dismissed]
+                properties:
+                  dismissed: { type: integer }
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+  /api/v1/organization/notifications/{id}/dismiss:
+    post:
+      tags: [Organizations]
+      operationId: dismissNotification
+      summary: Take one failed message off the list without sending it
+      parameters:
+        - $ref: '#/components/parameters/ResourceID'
+      responses:
+        '200':
+          description: How many messages were taken off the list
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [dismissed]
+                properties:
+                  dismissed: { type: integer }
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
   /api/v1/organization/notifications/{id}/retry:
     post:
       tags: [Organizations]
@@ -3201,6 +3243,11 @@ components:
           type: string
           format: uuid
           description: Optional organization switch target during refresh.
+        client_type: { type: string, enum: [web, mobile] }
+        separate_session:
+          type: boolean
+          default: false
+          description: Sent once by an iPhone home screen app, which starts with a copy of the browser's cookies. Returns a separate sign-in with the same time limits and leaves the browser's token valid. Workspace and Business only.
 
     LogoutRequest:
       type: object
@@ -3887,7 +3934,12 @@ components:
       type: object
       required: [action, expected_version]
       properties:
-        action: { type: string, example: start_inspection }
+        action:
+          type: string
+          example: start_inspection
+          description: >-
+            `continue_agreed_price` returns a CUSTOMER_REJECTED order to APPROVED_WAITING_FOR_SERVICE at
+            the earlier approved price. It answers 409 when no earlier price was approved.
         expected_version: { type: integer, minimum: 1 }
         reason: { type: string }
         notes: { type: string }
